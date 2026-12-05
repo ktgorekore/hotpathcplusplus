@@ -17,7 +17,7 @@ module(
     version = "0.1.0",
 )
 
-bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_java", version = "9.9.0")
 bazel_dep(name = "rules_jvm_external", version = "6.7")
 bazel_dep(name = "rules_shell", version = "0.8.0")
@@ -28,6 +28,7 @@ bazel_dep(name = "boost.unordered", version = "1.90.0.bcr.1")
 bazel_dep(name = "folly", version = "2026.08.31.00")
 bazel_dep(name = "googletest", version = "1.18.0.bcr.1")
 bazel_dep(name = "google_benchmark", version = "1.9.5")
+bazel_dep(name = "onetbb", version = "2023.2.0")
 
 maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
 maven.install(

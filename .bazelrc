@@ -20,13 +20,29 @@ build --copt=-Wall
 build --copt=-Wextra
 build --copt=-Wpessimizing-move
 
-# Hermetic Java 21 LTS Toolchain Configuration (for Episode 13 JVM vs C++)
+# Hermetic Java 21 LTS Toolchain Configuration (for Episodes 13-17)
 build --java_language_version=21
 build --tool_java_language_version=21
 build --java_runtime_version=remotejdk_21
 build --tool_java_runtime_version=remotejdk_21
 build --javacopt=-Xlint:all
 build --javacopt=-Werror
+
+# Hermetic Java 25 LTS Profile (for Episode 19 ConcurrentHashMap & JEP 519 Compact Object Headers)
+build:java25 --java_language_version=25
+build:java25 --java_runtime_version=remotejdk_25
+build:java25 --tool_java_language_version=25
+build:java25 --tool_java_runtime_version=remotejdk_25
+build:java25 --jvmopt=--enable-native-access=ALL-UNNAMED
+
+build:java25_compact --config=java25
+build:java25_compact --jvmopt=-XX:+UseCompactObjectHeaders
+
+build:java25_zgc --config=java25
+build:java25_zgc --jvmopt=-XX:+UseZGC
+build:java25_zgc --jvmopt=-Xms4g
+build:java25_zgc --jvmopt=-Xmx4g
+build:java25_zgc --jvmopt=-XX:+AlwaysPreTouch
 
 # Execution defaults to optimized mode
 run --compilation_mode=opt
