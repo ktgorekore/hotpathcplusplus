@@ -343,3 +343,38 @@ alias(
     name = "ep17_java_challenge",
     actual = "//episodes/high_performance/17_sequence_containers_physics:java_challenge",
 )
+
+alias(
+    name = "concurrent_maps",
+    actual = "//common/concurrent_maps:concurrent_maps",
+)
+
+alias(
+    name = "concurrent_maps_benchmark",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:benchmark",
+)
+
+alias(
+    name = "concurrent_maps_challenge",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:challenge",
+)
+
+alias(
+    name = "concurrent_maps_traps",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:live_concurrency_traps",
+)
+
+alias(
+    name = "concurrent_maps_tsan_repro",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:live_unsafe_erase_tsan_repro",
+)
+
+alias(
+    name = "ep19_java_forensics",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:java_map_forensics",
+)
+
+alias(
+    name = "ep19_java_forensics_compact",
+    actual = "//episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact",
+)

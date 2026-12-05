@@ -869,6 +869,42 @@ bazel run -c opt //episodes/high_performance/17_sequence_containers_physics:java
 
 ---
 
+## 📦 Episode 19: Concurrent Hash Maps on 16 Cores (`CloudEdgeGateway` — C++20 & Java 25 LTS)
+
+Located under [`common/concurrent_maps/`](common/concurrent_maps/) and [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/), this bare-metal 16-core benchmark, live concurrency trap suite, isolated `VmRSS` & `JEP 519` memory audit, unmultiplexed Linux `perf stat` PMU harness, and dual-compiler Zen 4 disassembly suite evaluates **five concurrent map architectures** across **C++20 (`std::shared_mutex`, `Sharded absl::flat_hash_map`, `oneTBB`, `Boost.Unordered`, `Meta Folly`, RCU & Shard-Per-Core)** and **OpenJDK 25 LTS (`ConcurrentHashMap`)** (Live Godbolt: [`https://godbolt.org/z/48Yq3h8vM`](https://godbolt.org/z/48Yq3h8vM)):
+
+- **Story 1 — Read-Heavy Tenant Feature Flags & Rate Policies (`95R/5W` & `99R/1W`, `524,288` Aged `64B` Entries):**
+  - On uniform random keys (`16T`), inline open-addressed **`boost::concurrent_flat_map`** leads at **`226.19 M/s`** (`folly::ConcurrentHashMapSIMD` `137.93 M/s`, `256-Shard absl::flat_hash_map` `116.56–137.77 M/s`, `tbb::concurrent_hash_map` `128.48 M/s`, Java 25 `111.28 M/s`).
+  - Under YCSB Scrambled Zipfian (`s = 0.99`) and a `25%` Viral Single-Key Surge, reader spinlocks (`tbb::const_accessor`, `boost::detail::foa::rw_spinlock`) invalidate shared cache lines across chiplets (`0.10–0.18 IPC`, `35.06–64.57 M/s`), while wait-free Hazard Pointers in **`folly::ConcurrentHashMapSIMD` (`363.74 M/s`, `1.23 IPC`)** and lock-free `tabAt` reads in **Java 25 `ConcurrentHashMap` (`358.43 M/s`)** keep hot nodes in MESI `Shared (S)`. On append-only interning (`95R/5I/0E`), **`tbb::concurrent_unordered_map`** leads at **`202.04 M/s`**—while `unsafe_erase` under concurrent `find()` triggers a live ThreadSanitizer data race (`live_unsafe_erase_tsan_repro`).
+- **Story 2 — Active Session Eviction Cache (`50R/25I/25E`), Memory, Resize Tail & API Traps:**
+  - Under high insert/erase churn (`524,288` `64B` sessions), inline **`boost::concurrent_flat_map` (`151.44 M/s` `8T` / `98.62 M/s` `16T`)**, **`256-Shard absl::flat_hash_map` (`107.73 M/s`, `577.38 µs` max resize)**, and **Java 25 `ConcurrentHashMap` (`123.06 M/s`, `8.67 µs` `p99.9` cooperative `helpTransfer`, `-12.3%` live heap with `-XX:+UseCompactObjectHeaders`)** outperform Hazard-Pointer node retirement (`folly_chm_simd` `19.17 M/s`). For `256B` `RichSessionProfile` values, **`boost::concurrent_node_map`** cuts RAM **`-70%`** (`76.2` vs. `251.3 MiB`) at `86.17 M/s`.
+  - Live reproducers verify `tbb::accessor` two-key deadlocks vs. `std::minmax` canonical ordering vs. `boost::concurrent_flat_map::visit` iterator-free closures (`live_concurrency_traps`), plus Java 25 `computeIfAbsent` recursive-update and bin-monitor stalls.
+- **Story 3 — Shared-Nothing Architectures vs. Wait-Free Shared Maps (`16T`):**
+  - Envoy-style **`RcuSnapshotDirectory`** reaches **`1,358.53 M/s`** viral reads (`1.75 ms` CoW write at `64K`, `46.85 ms` at `512K`); ScyllaDB/DragonflyDB-style **`ShardPerCoreSessionEngine`** achieves **`420.31 M/s`** key-affine (`-96%` `dTLB` misses) and **`194.61 M/s`** over a `16×16` SPSC mesh—yet caps on 1 owner core (`126.35 M/s`) under a `100%` 1-key hot-read burst where **`folly_chm_simd` (`1,230.45 M/s`)** and **Java 25 (`3,551.04 M/s`)** scale across all 16 cores.
+
+### Running Episode 19 C++20 & Java 25 LTS Tests, Benchmarks & Trap Reproducers
+
+```bash
+# Run C++20 GoogleTest (GCC & Clang) and Java 25 LTS JUnit 5 suites
+bazel test -c opt --config=java25 \
+  //common/concurrent_maps:concurrent_maps_test \
+  //episodes/high_performance/19_concurrent_hash_maps:java_map_test
+CC=clang CXX=clang++ bazel test -c opt //common/concurrent_maps:concurrent_maps_test
+
+# Run Google Benchmarks, live TBB/Boost/TSan trap reproducers & bare-metal challenge
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:benchmark -- --benchmark_min_time=0.20s
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:live_concurrency_traps -- --mode=all
+bazel run -c opt --copt=-fsanitize=thread --linkopt=-fsanitize=thread --copt=-g \
+  //episodes/high_performance/19_concurrent_hash_maps:live_unsafe_erase_tsan_repro
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=story1_scaling
+
+# Run Java 25 LTS ConcurrentHashMap suite & JEP 519 Compact Object Headers audit
+bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics -- --mode=all
+bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact -- --mode=mem_audit --label=java25_compact_jep519 --keys=1000000
+```
+
+---
+
 ## 📜 License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).  
