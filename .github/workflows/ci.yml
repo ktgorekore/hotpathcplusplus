@@ -115,3 +115,42 @@ jobs:
             --test_tag_filters=-benchmark \
             --copt=-march=x86-64-v3 \
             --copt=-mpclmul
+
+  java25-and-format:
+    name: Java Formatting & Java 25 LTS Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bazel
+        uses: bazelbuild/setup-bazelisk@v3
+
+      - name: Mount Bazel Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel
+          key: bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-${{ github.sha }}
+          restore-keys: |
+            bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-
+            bazel-java25-${{ runner.os }}-
+
+      - name: Enforce Google Java Formatting
+        run: |
+          bazel run //tools:format_java -- --check
+
+      - name: Build & Test Episode 19 under Hermetic Java 25 LTS
+        run: |
+          bazel build --config=java25 \
+            --color=yes \
+            --curses=no \
+            --verbose_failures \
+            //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics \
+            //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact
+          bazel test --config=java25 \
+            --color=yes \
+            --curses=no \
+            --verbose_failures \
+            --test_output=errors \
+            //episodes/high_performance/19_concurrent_hash_maps:java_map_test
