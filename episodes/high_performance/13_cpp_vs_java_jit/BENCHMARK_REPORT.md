@@ -27,7 +27,7 @@
 | **Cache Hierarchy** | `48 KiB` L1D per core (12-way) • `1 MiB` L2 per core (16-way) • `64 MiB` Shared L3 (`2 x 32 MiB` CCDs) |
 | **TLB Hierarchy** | `72`-entry L1 `dTLB` (full associativity) • `3,072`-entry L2 `dTLB` (`4 KiB` / `2 MiB` pages) |
 | **Operating System** | Linux Kernel `7.0` (`x86_64`) with unmultiplexed hardware PMU `perf_event_paranoid` access |
-| **Build Orchestrator** | **Bazel 9.3.0** (`Bzlmod` via [`MODULE.bazel`](../../MODULE.bazel)) |
+| **Build Orchestrator** | **Bazel 9.3.0** (`Bzlmod` via [`MODULE.bazel`](../../../MODULE.bazel)) |
 | **C++20 Toolchain** | **GCC 13.3.0** (`-std=c++20 -O3 -march=native -Wall -Wextra -Wpessimizing-move` and `-flto`) + **Google Benchmark 1.9.5** |
 | **Java 21 Toolchain** | **Hermetic OpenJDK 21.0.2 LTS** (`HotSpot 64-Bit Server VM`, Tier 4 C2 JIT, `-Xms4g -Xmx4g -XX:+AlwaysPreTouch`) + **OpenJDK JMH 1.37** |
 
@@ -107,7 +107,7 @@ BM_Battle1_Java21_Megamorphic_VirtualCall                              avgt     
 
 ### 3.2 Code Snippets & Disassembly Involved in Battle 1
 
-#### A. C++20 Naive Cross-TU OOP vs. Idiomatic `FlatEvent` Value Struct ([`cpp_vs_java_jit.h`](cpp_vs_java_jit.h) & [`cpp_vs_java_jit_oop_tu.cc`](cpp_vs_java_jit_oop_tu.cc))
+#### A. C++20 Naive Cross-TU OOP vs. Idiomatic `FlatEvent` Value Struct ([`cpp_vs_java_jit.h`](../../../common/cpp_vs_java_jit/cpp_vs_java_jit.h) & [`cpp_vs_java_jit_oop_tu.cc`](../../../common/cpp_vs_java_jit/cpp_vs_java_jit_oop_tu.cc))
 ```cpp
 // 1. Naive Java-Style C++ OOP (Defined across a separate translation unit in cpp_vs_java_jit_oop_tu.cc)
 struct OrderResult {
@@ -236,7 +236,7 @@ add    rbx, rdx
 
 ### 4.2 Code Snippets & Disassembly Involved in Battle 2
 
-#### A. C++20 Contiguous `std::vector<Order>` (AoS) vs. `OrderBookSoA` (AVX-512 SoA) ([`cpp_vs_java_jit.h`](cpp_vs_java_jit.h))
+#### A. C++20 Contiguous `std::vector<Order>` (AoS) vs. `OrderBookSoA` (AVX-512 SoA) ([`cpp_vs_java_jit.h`](../../../common/cpp_vs_java_jit/cpp_vs_java_jit.h))
 ```cpp
 // 1. Contiguous 32-Byte Array-of-Structures (2 complete orders per 64-byte cache line)
 struct alignas(32) Order {
@@ -362,7 +362,7 @@ public long scanPrimitiveSoA() {
 
 ### 5.2 Code Snippets Involved in Battle 3
 
-#### A. C++20 Pre-Faulted Intrusive Slab Pool ([`cpp_vs_java_jit.h`](cpp_vs_java_jit.h))
+#### A. C++20 Pre-Faulted Intrusive Slab Pool ([`cpp_vs_java_jit.h`](../../../common/cpp_vs_java_jit/cpp_vs_java_jit.h))
 ```cpp
 class SlabOrderPool {
  public:

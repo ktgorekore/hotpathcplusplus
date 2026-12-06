@@ -17,12 +17,10 @@
 # 🎬 Episode 07: The Silicon Time Machine (Out-of-Order Execution)
 
 > **Subtitle:** The Silicon Time Machine: Out-of-Order Execution, Instruction-Level Parallelism & The Superscalar Pipeline  
-> **Duration Target:** ~07:30 (Masterclass Deep Dive) | 3 Companion YouTube Shorts (7A, 7B, 7C)  
-> **Host:** Marcus (Systems Architect, 16+ Years Experience in Low-Latency Systems Architecture)  
-> **Status:** Production Ready (Full HeyGen Masterclass + 3 Companion Shorts Packages Fully Rendered)  
+> **Channel:** [Hot Path Engineering (`@HotPathEng`)](https://youtube.com/@HotPathEng)
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/w/cpp/20)
-[![Bazel 9](https://img.shields.io/badge/Bazel-9.2.0-green.svg)](https://bazel.build/)
+[![Bazel 9](https://img.shields.io/badge/Bazel-9.3.3-green.svg)](https://bazel.build/)
 [![Google Benchmark](https://img.shields.io/badge/Google_Benchmark-1.9.5-brightgreen.svg)](https://github.com/google/benchmark)
 
 ---
@@ -124,53 +122,24 @@ double total = (sum0 + sum1) + (sum2 + sum3);
 
 ---
 
-## 📦 Complete Video Production Packages (HeyGen Studio Ready)
+## 📂 Companion Code & Deliverables
 
-### 1. Full Masterclass Episode 07 (18 Scenes • ~07:45 Total)
-- **Specification:** 16:9 Landscape (`1920x1080` @ 25fps), Pure Video (`-an`, no audio stream for HeyGen video studio).
-- **Layout:** Left 65% (`x=40..1240`) Technical Animation & IDE Typing | Right 35% (`x=1270..1880`) Host Badge & Marcus Avatar Slot (`x=1580, y=540`).
-- **Production Script:** [HEYGEN_FULL_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/HEYGEN_FULL_PRODUCTION_SCRIPT.md)
-- **Upload Metadata Kit:** [YOUTUBE_FULL_EPISODE_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/YOUTUBE_FULL_EPISODE_UPLOAD_METADATA.md)
-- **Animated Slides Directory:** `episodes/07_out_of_order_execution/heygen_materials/animated_slides/` (`animated_scene_01.mp4`..`18.mp4`).
-
-### 2. Companion YouTube Short 7A: "The Bouncer and the Kitchen"
-- **Specification:** 9:16 Vertical Video (`1080x1920` @ 25fps), Pure Video (`-an`).
-- **Production Script:** [HEYGEN_SHORTS_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/HEYGEN_SHORTS_PRODUCTION_SCRIPT.md)
-- **Upload Kit:** [YOUTUBE_SHORTS_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/YOUTUBE_SHORTS_UPLOAD_METADATA.md)
-- **Assets Directory:** `episodes/07_out_of_order_execution/shorts/heygen_assets/` (`anim_s1.mp4`..`s6.mp4`, `animated_shorts_s1.mp4`..`s6.mp4`, `shorts_animated_background_full.mp4`).
-
-### 3. Companion YouTube Short 7B: "The Illusion of Sequential Execution"
-- **Specification:** 9:16 Vertical Video (`1080x1920` @ 25fps), Pure Video (`-an`).
-- **Production Script:** [HEYGEN_SHORTS_7B_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/HEYGEN_SHORTS_7B_PRODUCTION_SCRIPT.md)
-- **Upload Kit:** [YOUTUBE_SHORTS_7B_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/YOUTUBE_SHORTS_7B_UPLOAD_METADATA.md)
-- **Assets Directory:** `episodes/07_out_of_order_execution/shorts/heygen_assets_7b/` (`anim_s1.mp4`..`s6.mp4`, `animated_shorts_7b_s1.mp4`..`s6.mp4`, `shorts_7b_animated_background_full.mp4`).
-
-### 4. Companion YouTube Short 7C: "The Data Dependency Traffic Jam"
-- **Specification:** 9:16 Vertical Video (`1080x1920` @ 25fps), Pure Video (`-an`).
-- **Production Script:** [HEYGEN_SHORTS_7C_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/HEYGEN_SHORTS_7C_PRODUCTION_SCRIPT.md)
-- **Upload Kit:** [YOUTUBE_SHORTS_7C_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/07_out_of_order_execution/shorts/YOUTUBE_SHORTS_7C_UPLOAD_METADATA.md)
-- **Assets Directory:** `episodes/07_out_of_order_execution/shorts/heygen_assets_7c/` (`anim_s1.mp4`..`s6.mp4`, `animated_shorts_7c_s1.mp4`..`s6.mp4`, `shorts_7c_animated_background_full.mp4`).
+- [`../../../common/execution/execution_pipeline.h`](../../../common/execution/execution_pipeline.h) — Core ILP dependency chain and multi-accumulator reduction primitives.
+- [`../../../common/execution/execution_pipeline_test.cc`](../../../common/execution/execution_pipeline_test.cc) — GoogleTest verification suite.
+- [`benchmark.cc`](benchmark.cc) — Google Benchmark suite comparing dependent hash/float chains against 4-way and 8-way multi-accumulator pipelines.
+- [`challenge.cc`](challenge.cc) — Episode 07 Community Challenge (1st-order autoregressive IIR filter vs. 4-step algebraic lookahead).
 
 ---
 
-## 🛠️ Reproduction & Tooling Commands
+## 🛠️ Reproduction Commands (Bazel 9)
 
 ```bash
-# 1. Run Google Benchmark suite
+# 1. Run GoogleTest verification suite
+bazel test //common/execution:execution_pipeline_test
+
+# 2. Run Google Benchmark suite
 bazel run -c opt //episodes/high_performance/07_out_of_order_execution:benchmark
 
-# 2. Run community challenge
+# 3. Run Community Challenge
 bazel run -c opt //episodes/high_performance/07_out_of_order_execution:challenge
-
-# 3. Re-render Short 7A materials
-python3 episodes/07_out_of_order_execution/shorts/tools/generate_shorts_materials.py
-
-# 4. Re-render Short 7B materials
-python3 episodes/07_out_of_order_execution/shorts/tools/generate_shorts_7b_materials.py
-
-# 5. Re-render Short 7C materials
-python3 episodes/07_out_of_order_execution/shorts/tools/generate_shorts_7c_materials.py
-
-# 6. Re-render Full Episode 7 animated slides (18 scenes)
-python3 episodes/07_out_of_order_execution/tools/generate_heygen_materials.py
 ```

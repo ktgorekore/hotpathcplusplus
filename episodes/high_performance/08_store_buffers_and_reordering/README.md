@@ -17,12 +17,10 @@
 # 🎬 Episode 08: The Concurrency Mystery (Store Buffers & Reordering)
 
 > **Subtitle:** Why Multi-Threading Breaks Reality: Store Buffers, Total Store Order, and C++20 Atomics  
-> **Duration Target:** ~08:25 (46-Scene Masterclass Deep Dive) | 2 Companion YouTube Shorts (8A, 8B)  
-> **Host:** Marcus (Systems Architect, 16+ Years Experience in Low-Latency Systems Architecture)  
-> **Status:** Production Ready (Full 46-Scene HeyGen Masterclass + 2 Companion Shorts Packages Fully Rendered)  
+> **Channel:** [Hot Path Engineering (`@HotPathEng`)](https://youtube.com/@HotPathEng)
 
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/w/cpp/20)
-[![Bazel 9](https://img.shields.io/badge/Bazel-9.3.0-green.svg)](https://bazel.build/)
+[![Bazel 9](https://img.shields.io/badge/Bazel-9.3.3-green.svg)](https://bazel.build/)
 [![Google Benchmark](https://img.shields.io/badge/Google_Benchmark-1.9.5-brightgreen.svg)](https://github.com/google/benchmark)
 
 ---
@@ -74,47 +72,24 @@ Following our single-threaded deep dive into Out-of-Order Execution in Episode 0
 
 ---
 
-## 📦 Complete Video Production Packages (HeyGen Studio Ready)
+## 📂 Companion Code & Deliverables
 
-### 1. Full Masterclass Episode 08 (46 Scenes across 6 Acts • ~08:25 Total)
-- **Specification:** 16:9 Landscape (`1920x1080` @ 25fps), Pure Video (`-an`, audioless for HeyGen Studio).
-- **Production Script:** [HEYGEN_FULL_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/HEYGEN_FULL_PRODUCTION_SCRIPT.md)
-- **Upload Metadata Kit:** [YOUTUBE_FULL_EPISODE_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/YOUTUBE_FULL_EPISODE_UPLOAD_METADATA.md)
-- **Animated Slides Directory:** `episodes/08_store_buffers_and_reordering/heygen_materials/animated_slides/` (`animated_scene_01.mp4` .. `animated_scene_46.mp4`).
-
-### 2. Companion YouTube Short 8A: "The CPU's Secret Outbox & When the CPU Shuffles the Deck"
-- **Specification:** 9:16 Vertical Video (`1080x1920` @ 25fps), Pure Video (`-an`), 8 Scenes.
-- **Production Script:** [HEYGEN_SHORTS_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/shorts/HEYGEN_SHORTS_PRODUCTION_SCRIPT.md)
-- **Upload Kit:** [YOUTUBE_SHORTS_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/shorts/YOUTUBE_SHORTS_UPLOAD_METADATA.md)
-- **Assets Directory:** `episodes/08_store_buffers_and_reordering/shorts/heygen_assets/` (`animated_shorts_8a_s1.mp4`..`s8.mp4`, `anim_s1.mp4`..`s8.mp4`, `shorts_8a_animated_background_full.mp4`).
-
-### 3. Companion YouTube Short 8B: "The Read-Modify-Write Illusion & Atomic Teamwork"
-- **Specification:** 9:16 Vertical Video (`1080x1920` @ 25fps), Pure Video (`-an`), 8 Scenes.
-- **Production Script:** [HEYGEN_SHORTS_8B_PRODUCTION_SCRIPT.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/shorts/HEYGEN_SHORTS_8B_PRODUCTION_SCRIPT.md)
-- **Upload Kit:** [YOUTUBE_SHORTS_8B_UPLOAD_METADATA.md](file:///home/kelvingorekore/projects/hotpathcpp/episodes/08_store_buffers_and_reordering/shorts/YOUTUBE_SHORTS_8B_UPLOAD_METADATA.md)
-- **Assets Directory:** `episodes/08_store_buffers_and_reordering/shorts/heygen_assets_8b/` (`animated_shorts_8b_s1.mp4`..`s8.mp4`, `anim_s1.mp4`..`s8.mp4`, `shorts_8b_animated_background_full.mp4`).
+- [`../../../common/store_buffer/store_buffer.h`](../../../common/store_buffer/store_buffer.h) — Dekker Store-Load reordering litmus test, SPSC ring buffer (`seq_cst` vs. `acquire`/`release`), and atomic RMW helpers.
+- [`../../../common/store_buffer/store_buffer_test.cc`](../../../common/store_buffer/store_buffer_test.cc) — GoogleTest verification suite.
+- [`benchmark.cc`](benchmark.cc) — Google Benchmark suite comparing `relaxed`, `acquire`/`release`, `seq_cst`, SPSC queues, and multi-thread `fetch_add`.
+- [`challenge.cc`](challenge.cc) — Episode 08 Community Concurrency Challenge (live 200,000-trial Dekker litmus test + 2,000,000-message 2-core SPSC handoff).
 
 ---
 
-## 🛠️ Reproduction & Tooling Commands
+## 🛠️ Reproduction Commands (Bazel 9)
 
 ```bash
-# 1. Run Google Benchmark suite
+# 1. Run GoogleTest verification suite
+bazel test //common/store_buffer:store_buffer_test
+
+# 2. Run Google Benchmark suite
 bazel run -c opt //episodes/high_performance/08_store_buffers_and_reordering:benchmark
 
-# 2. Run Community Concurrency Challenge (Dekker Litmus + Cross-Core SPSC)
+# 3. Run Community Concurrency Challenge (Dekker Litmus + Cross-Core SPSC)
 bazel run -c opt //episodes/high_performance/08_store_buffers_and_reordering:challenge
-
-# 3. Render Short 8A audioless animated slides (8 scenes)
-python3 episodes/08_store_buffers_and_reordering/shorts/tools/generate_shorts_8a_materials.py
-
-# 4. Render Short 8B audioless animated slides (8 scenes)
-python3 episodes/08_store_buffers_and_reordering/shorts/tools/generate_shorts_8b_materials.py
-
-# 5. Render Full Episode 08 audioless animated slides (46 scenes)
-python3 episodes/08_store_buffers_and_reordering/tools/generate_heygen_materials.py
-
-# 6. Render Episode 08 & Shorts 8A/8B High-CTR 3D Thumbnails
-python3 episodes/08_store_buffers_and_reordering/tools/generate_thumbnails.py
-python3 episodes/08_store_buffers_and_reordering/shorts/tools/generate_thumbnails_shorts.py
 ```

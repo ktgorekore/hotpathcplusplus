@@ -27,7 +27,7 @@
 | **Cache Hierarchy** | `48 KiB` L1D per core (12-way) • `1 MiB` L2 per core (16-way) • `64 MiB` Shared L3 (`2 x 32 MiB` CCDs) |
 | **TLB Hierarchy** | `72`-entry L1 `dTLB` (full associativity) • `3,072`-entry L2 `dTLB` (`4 KiB` / `2 MiB` pages) |
 | **Operating System** | Linux Kernel `7.0.0-42-generic` (`x86_64`) with unmultiplexed hardware PMU access (`perf_event_paranoid = -1`) |
-| **Build Orchestrator** | **Bazel 9.3.0** (`Bzlmod` via [`MODULE.bazel`](../../MODULE.bazel)) |
+| **Build Orchestrator** | **Bazel 9.3.0** (`Bzlmod` via [`MODULE.bazel`](../../../MODULE.bazel)) |
 | **C++20 Toolchains** | **GCC 13.3.0** & **Ubuntu Clang 18.1.3** (`-std=c++20 -O3 -march=native -D_GLIBCXX_ASSERTIONS`) + **Google Benchmark 1.9.5** |
 | **Rust Toolchain** | **rustc 1.91.0** (`f8297e351`, `--edition=2021 -C opt-level=3 -C target-cpu=native`) |
 | **Java 21 Toolchain** | **OpenJDK 21.0.12.1 LTS** / Hermetic **OpenJDK 21.0.2 LTS** (`HotSpot 64-Bit Server VM`, Tier 4 C2 JIT, G1GC & Generational ZGC) + **OpenJDK JMH 1.37** |
@@ -239,7 +239,7 @@ In a real HFT order book, raw pointers (`Order*`) cannot be held across mutation
 
 ## 6. Authentic Captured Sessions & Visual Evidence
 
-All visual assets in [`assets/`](assets/) were captured from live processes on this AMD Ryzen 9 9950X host via [`tools/real_screenshot.py`](../../tools/real_screenshot.py):
+All visual assets in [`assets/`](assets/) were captured from live processes on this AMD Ryzen 9 9950X host (decorated X11 terminal via Xvfb/xfwm4/xterm and live Compiler Explorer via headless Chrome):
 
 1. **[`assets/live_session_1_uaf_and_asan.png`](assets/live_session_1_uaf_and_asan.png):** Live Session 1A/1B terminal capture showing `clang++ -std=c++20 -O3 -Wall -Wextra -Wdangling` compiling `live_uaf_repro.cc` with zero warnings and silently corrupting `best_bid->price_ticks` via 64-byte `tcache` reuse, followed by `clang++ -fsanitize=address` catching the 8-byte read inside the freed 64-byte block.
 2. **[`assets/live_session_1_rust_borrow_checker.png`](assets/live_session_1_rust_borrow_checker.png):** Live Session 1C terminal capture showing `rustc --edition=2021 live_uaf_repro.rs` rejecting the mutable borrow with `error[E0502]`, followed by `--cfg safe_slab` rejecting stale `OrderHandle {index=0, generation=1}` in O(1).
