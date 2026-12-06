@@ -161,10 +161,11 @@ class alignas(kCacheLineBytes) MutexRouteCache {
  * @class SeqlockRouteCache
  * @brief Linux-kernel-style Sequence Lock (`Seqlock`) for read-heavy caches.
  *
- * Writers increment `seq_` to an odd number before updating `entry_` and to the
- * next even number on completion. Readers verify `seq_` is even and unchanged
- * (`s0 == s1`), executing zero atomic writes and keeping all reader cores in
- * the MESI `Shared (S)` state.
+ * Writers (serialized via `writer_mtx_`) increment `seq_` to an odd number
+ * before updating the atomic payload fields and to the next even number on
+ * completion. Readers verify `seq_` is even and unchanged (`s0 == s1`),
+ * executing zero atomic writes and keeping all reader cores in the MESI
+ * `Shared (S)` state with zero C++20 data races.
  */
 class alignas(kCacheLineBytes) SeqlockRouteCache {
  public:
@@ -173,12 +174,15 @@ class alignas(kCacheLineBytes) SeqlockRouteCache {
    * @param next Updated routing entry snapshot.
    */
   void Write(const RouteEntry& next) noexcept {
+    std::lock_guard<std::mutex> guard(writer_mtx_);
     const std::uint64_t s = seq_.load(std::memory_order_relaxed);
-    seq_.store(s + 1, std::memory_order_release);  // Odd = writer active
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-    entry_ = next;
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-    seq_.store(s + 2, std::memory_order_release);  // Even = consistent
+    seq_.store(s + 1ULL, std::memory_order_relaxed);  // Odd = writer active
+    std::atomic_thread_fence(std::memory_order_release);
+    upstream_ip_.store(next.upstream_ip, std::memory_order_relaxed);
+    timeout_ms_.store(next.timeout_ms, std::memory_order_relaxed);
+    weight_.store(next.weight, std::memory_order_relaxed);
+    checksum_.store(next.checksum, std::memory_order_relaxed);
+    seq_.store(s + 2ULL, std::memory_order_release);  // Even = consistent
   }
 
   /**
@@ -186,26 +190,33 @@ class alignas(kCacheLineBytes) SeqlockRouteCache {
    * @return Tear-free snapshot of the current routing entry.
    */
   [[nodiscard]] RouteEntry Read() const noexcept {
-    RouteEntry copy;
-    std::uint64_t s0 = 0;
-    std::uint64_t s1 = 0;
-    do {
-      s0 = seq_.load(std::memory_order_acquire);
+    for (;;) {
+      const std::uint64_t s0 = seq_.load(std::memory_order_acquire);
       if ((s0 & 1ULL) != 0ULL) {
         _mm_pause();
         continue;
       }
-      std::atomic_signal_fence(std::memory_order_acq_rel);
-      copy = entry_;
+      RouteEntry copy;
+      copy.upstream_ip = upstream_ip_.load(std::memory_order_relaxed);
+      copy.timeout_ms = timeout_ms_.load(std::memory_order_relaxed);
+      copy.weight = weight_.load(std::memory_order_relaxed);
+      copy.checksum = checksum_.load(std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_acquire);
-      s1 = seq_.load(std::memory_order_relaxed);
-    } while (s0 != s1);
-    return copy;
+      const std::uint64_t s1 = seq_.load(std::memory_order_relaxed);
+      if (s0 == s1) {
+        return copy;
+      }
+      _mm_pause();
+    }
   }
 
  private:
   alignas(kCacheLineBytes) std::atomic<std::uint64_t> seq_{0};
-  RouteEntry entry_{};
+  std::atomic<std::uint64_t> upstream_ip_{0x0A000001ULL};
+  std::atomic<std::uint64_t> timeout_ms_{250ULL};
+  std::atomic<std::uint64_t> weight_{100ULL};
+  std::atomic<std::uint64_t> checksum_{0x0A000001ULL ^ 250ULL ^ 100ULL};
+  alignas(kCacheLineBytes) std::mutex writer_mtx_;
 };
 
 /**

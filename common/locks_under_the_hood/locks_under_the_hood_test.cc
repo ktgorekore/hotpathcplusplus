@@ -98,6 +98,42 @@ TEST(LocksUnderTheHoodTest, SeqlockGuaranteesTearFreeMultiFieldReads) {
   }
 }
 
+TEST(LocksUnderTheHoodTest, SeqlockGuaranteesTearFreeReadsWithMultipleWriters) {
+  SeqlockRouteCache cache;
+  std::atomic<bool> stop{false};
+
+  std::vector<std::thread> writers;
+  for (std::uint64_t w = 0; w < 4; ++w) {
+    writers.emplace_back([&, w]() {
+      for (std::uint64_t i = 1; i <= 5'000; ++i) {
+        const std::uint64_t ip = 0x0A000000ULL + (w << 16) + i;
+        const std::uint64_t timeout = 100ULL + ((w + i) & 255ULL);
+        const std::uint64_t weight = (w + 1ULL) * i * 3ULL;
+        const std::uint64_t checksum = ip ^ timeout ^ weight;
+        cache.Write(RouteEntry{ip, timeout, weight, checksum});
+      }
+    });
+  }
+
+  std::vector<std::thread> readers;
+  for (int r = 0; r < 8; ++r) {
+    readers.emplace_back([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        const RouteEntry e = cache.Read();
+        EXPECT_EQ(e.upstream_ip ^ e.timeout_ms ^ e.weight, e.checksum);
+      }
+    });
+  }
+
+  for (auto& th : writers) {
+    th.join();
+  }
+  stop.store(true, std::memory_order_release);
+  for (auto& th : readers) {
+    th.join();
+  }
+}
+
 TEST(LocksUnderTheHoodTest, ShardedHashMapPreservesConcurrentUpsertCount) {
   constexpr std::size_t kThreads = 16;
   constexpr std::size_t kOpsPerThread = 5'000;
