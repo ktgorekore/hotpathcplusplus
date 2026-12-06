@@ -40,6 +40,16 @@ alias(
 )
 
 alias(
+    name = "rcu_hash_map",
+    actual = "//common/concurrency:rcu_hash_map",
+)
+
+alias(
+    name = "rcu_hash_map_benchmark",
+    actual = "//common/concurrency:rcu_hash_map_benchmark",
+)
+
+alias(
     name = "measurement_harness",
     actual = "//common/measurement:measurement_harness",
 )
@@ -377,4 +387,14 @@ alias(
 alias(
     name = "ep19_java_forensics_compact",
     actual = "//episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact",
+)
+
+alias(
+    name = "ai_ep02_benchmark",
+    actual = "//episodes/ai/02_how_ai_learns:benchmark",
+)
+
+alias(
+    name = "ai_ep02_challenge",
+    actual = "//episodes/ai/02_how_ai_learns:challenge",
 )

@@ -24,11 +24,35 @@ if [[ ! -x "${FORMATTER_BIN}" ]]; then
   FORMATTER_BIN="$(dirname "$0")/google_java_format"
 fi
 
-TARGET_DIR="${1:-.}"
-echo "Formatting Java source files in: ${TARGET_DIR}..."
-
-find "${TARGET_DIR}" -type f -name "*.java" -not -path "*/.*" -not -path "*/bazel-*/*" | while read -r file; do
-  "${FORMATTER_BIN}" --replace "${file}"
+CHECK_MODE=false
+TARGET_DIR=""
+for arg in "$@"; do
+  if [[ "${arg}" == "--check" ]]; then
+    CHECK_MODE=true
+  elif [[ -z "${TARGET_DIR}" ]]; then
+    TARGET_DIR="${arg}"
+  fi
 done
 
-echo "Formatting completed successfully."
+if [[ -z "${TARGET_DIR}" ]]; then
+  TARGET_DIR="${BUILD_WORKSPACE_DIRECTORY:-.}"
+fi
+
+mapfile -t JAVA_FILES < <(
+  find "${TARGET_DIR}" -type f -name "*.java" -not -path "*/.*" -not -path "*/bazel-*/*" | sort
+)
+
+if [[ ${#JAVA_FILES[@]} -eq 0 ]]; then
+  echo "No Java source files found in: ${TARGET_DIR}."
+  exit 0
+fi
+
+if [[ "${CHECK_MODE}" == "true" ]]; then
+  echo "Checking Google Java formatting for ${#JAVA_FILES[@]} files in: ${TARGET_DIR}..."
+  "${FORMATTER_BIN}" --dry-run --set-exit-if-changed "${JAVA_FILES[@]}"
+  echo "Java formatting check passed."
+else
+  echo "Formatting ${#JAVA_FILES[@]} Java source files in: ${TARGET_DIR}..."
+  "${FORMATTER_BIN}" --replace "${JAVA_FILES[@]}"
+  echo "Formatting completed successfully."
+fi
