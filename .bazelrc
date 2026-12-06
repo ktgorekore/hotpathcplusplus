@@ -18,7 +18,13 @@ build --copt=-O3
 build --copt=-march=native
 build --copt=-Wall
 build --copt=-Wextra
-build --copt=-Wpessimizing-move
+build --cxxopt=-Wpessimizing-move
+
+# Treat third-party headers as system includes (-isystem) and suppress
+# third-party dependency warnings (e.g. glog/folly -Wsign-compare) while
+# keeping strict -Wall -Wextra -Wpessimizing-move on all repository code.
+build --features=external_include_paths
+build --per_file_copt=external/.*@-w
 
 # Hermetic Java 21 LTS Toolchain Configuration (for Episodes 13-17)
 build --java_language_version=21
