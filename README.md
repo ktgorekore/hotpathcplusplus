@@ -21,8 +21,8 @@
 [![YouTube Channel](https://img.shields.io/badge/YouTube-Hot%20Path%20Engineering-red?logo=youtube)](https://youtube.com/@HotPathEng)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/w/cpp/20)
 [![Rust](https://img.shields.io/badge/Rust-1.91-orange.svg)](https://www.rust-lang.org/)
-[![Java 21](https://img.shields.io/badge/Java-21_LTS-purple.svg)](https://openjdk.org/)
-[![Bazel 9](https://img.shields.io/badge/Bazel-9.3-green.svg)](https://bazel.build/)
+[![Java 21 & 25 LTS](https://img.shields.io/badge/Java-21_%26_25_LTS-purple.svg)](https://openjdk.org/)
+[![Bazel 9](https://img.shields.io/badge/Bazel-9.3.3-green.svg)](https://bazel.build/)
 [![Google Benchmark](https://img.shields.io/badge/Google_Benchmark-1.9.5-brightgreen.svg)](https://github.com/google/benchmark)
 [![CI](https://github.com/ktgorekore/hotpathcplusplus/actions/workflows/ci.yml/badge.svg)](https://github.com/ktgorekore/hotpathcplusplus/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -47,15 +47,16 @@ All episode companion benchmarks, challenges, and hardware verification suites a
 | **Episode 06** | **Stop Chasing Pointers: The Cost of Abstraction (OOP vs. std::variant)** | [`episodes/high_performance/06_cost_of_abstraction/`](episodes/high_performance/06_cost_of_abstraction/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 07** | **The Silicon Time Machine: Out-of-Order Execution & The Superscalar Pipeline** | [`episodes/high_performance/07_out_of_order_execution/`](episodes/high_performance/07_out_of_order_execution/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 08** | **The Concurrency Mystery: Store Buffers, Total Store Order & C++20 Atomics** | [`episodes/high_performance/08_store_buffers_and_reordering/`](episodes/high_performance/08_store_buffers_and_reordering/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
-| **Episode 09** | **Inside the Silicon Switchboard: MESI Coherency, Split Locks & CAS Storms** | [`episodes/high_performance/09_mesi_and_atomics/`](episodes/high_performance/09_mesi_and_atomics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
-| **Episode 10** | **Why a 3-Line C++ Spinlock Is 3.3x SLOWER Than `std::mutex` (And the 1-Line Fix)** | [`episodes/high_performance/10_locks_under_the_hood/`](episodes/high_performance/10_locks_under_the_hood/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 09** | **Scaling Lock-Free C++ Across 16 Cores (MESI Coherency, RFO Traffic & Production Patterns)** | [`episodes/high_performance/09_mesi_and_atomics/`](episodes/high_performance/09_mesi_and_atomics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 10** | **Locks Under the Hood — Why `std::shared_mutex` Is Slower Than `std::mutex`, Seqlocks, `futex` & 64-Shard Maps** | [`episodes/high_performance/10_locks_under_the_hood/`](episodes/high_performance/10_locks_under_the_hood/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 11** | **Every Pointer Is a Lie: Syscalls, Page Faults & the Hardware MMU in C++20** | [`episodes/high_performance/11_syscalls_traps_and_mmu/`](episodes/high_performance/11_syscalls_traps_and_mmu/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
-| **Episode 12** | **What Actually Happens When We Call `new` in C++? (`malloc`, Arenas, Slab Pools & C++17 `std::pmr`)** | [`episodes/high_performance/12_memory_allocators_and_pmr/`](episodes/high_performance/12_memory_allocators_and_pmr/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 12** | **Why Our C++ Code Got 7.5x Slower Hours Later (`malloc`, Arenas, Slab Pools & C++17 `std::pmr`)** | [`episodes/high_performance/12_memory_allocators_and_pmr/`](episodes/high_performance/12_memory_allocators_and_pmr/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 13** | **Is C++ Actually Faster Than Java? (When the JIT Wins, Why It Loses & What 'Fast' Means in Production)** | [`episodes/high_performance/13_cpp_vs_java_jit/`](episodes/high_performance/13_cpp_vs_java_jit/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 14** | **The Physics of Memory Safety: C++20 vs. Rust 1.91 vs. Java 21 (Spatial Bounds, AVX-512 & Temporal Lifetimes)** | [`episodes/high_performance/14_memory_safety_physics/`](episodes/high_performance/14_memory_safety_physics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 15** | **C++ vs. Rust vs. Java Hash Maps — How Memory Layout Decides Everything** | [`episodes/high_performance/15_hash_maps_across_languages/`](episodes/high_performance/15_hash_maps_across_languages/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 16** | **Production C++ Hash Maps: Abseil vs. Folly F14 vs. Boost (And What Actually Breaks)** | [`episodes/high_performance/16_cpp_hash_maps_deep_dive/`](episodes/high_performance/16_cpp_hash_maps_deep_dive/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 17** | **Sequence Containers on Real Hardware: Arrays, Linked Lists & Ring Buffers (C++20, Rust 1.91 & Java 21)** | [`episodes/high_performance/17_sequence_containers_physics/`](episodes/high_performance/17_sequence_containers_physics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 19** | **Concurrent Hash Maps on 16 Cores: Abseil, oneTBB, Boost, Folly, RCU & Java 25 LTS** | [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 
 ### 🧠 Track 2: AI & Deep Learning Systems (`episodes/ai/`)
 
@@ -156,9 +157,11 @@ Located under [`common/concurrency/`](common/concurrency/), this header provides
 ## 🛠️ Quick Start & Building with Bazel 9
 
 ### Prerequisites
-- **Operating System:** Linux (Kernel 5.4+ recommended for POSIX shm & MMU support)
-- **Compiler:** GCC 11+ or Clang 13+ with `-std=c++20` support
-- **Build System:** [Bazel 9](https://bazel.build/) or [Bazelisk](https://github.com/bazelbuild/bazelisk)
+- **Operating System:** Linux (Kernel 5.4+ recommended for POSIX shm, `futex`, and MMU/PMU support)
+- **Compiler:** GCC 13+ or Clang 18+ with `-std=c++20` support
+- **Build System:** [Bazel 9](https://bazel.build/) (`9.3.3` via [`.bazelversion`](.bazelversion)) or [Bazelisk](https://github.com/bazelbuild/bazelisk)
+- **Java Toolchains:** Provisioned hermetically by Bazel (`remotejdk_21` by default for Episodes 13–17; `--config=java25` / `remotejdk_25` for Episode 19)
+- **Optional:** Rust `1.91+` (`rustc`) for Rust parity suites in Episodes 14, 15, and 17; Python 3 + PyTorch for Track 2 AI scripts
 
 ### 1. Clone the Repository
 ```bash
@@ -173,10 +176,13 @@ bazel build //...
 
 ### 3. Run the Unit Test Suite
 ```bash
-# Run all tests (shared memory + seqlock)
+# Run all C++20 (GoogleTest) and Java (JUnit 5) unit tests across all episodes
 bazel test //...
 
-# Run SeqLock unit tests specifically
+# Run Episode 19 Java 25 LTS JUnit 5 suite under hermetic OpenJDK 25
+bazel test --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_test
+
+# Run a single module test specifically
 bazel test //common/concurrency:seqlock_test
 ```
 
@@ -187,7 +193,7 @@ bazel run -c opt //:seqlock_benchmark
 
 # Run Broadcast Ring Buffer benchmark harness
 bazel run -c opt //:benchmark
-```
+
 # Profile CPU hardware PMU counters with Linux perf
 perf stat -e cycles,instructions,cache-misses,branch-misses \
     ./bazel-bin/common/shared_memory/broadcast_ring_buffer_benchmark
@@ -567,22 +573,23 @@ bazel run -c opt //episodes/high_performance/08_store_buffers_and_reordering:cha
 
 ---
 
-## 🔄 Episode 09: Inside the Silicon Switchboard (MESI, Split Locks & CAS Storms)
+## 🔄 Episode 09: Scaling Lock-Free C++ Across 16 Cores (MESI Coherency, RFO Traffic & Production Patterns)
 
-Located under [`common/mesi_coherency/`](common/mesi_coherency/) and [`episodes/high_performance/09_mesi_and_atomics/`](episodes/high_performance/09_mesi_and_atomics/), this module explores how 64-byte cache lines physically move across multi-core processors under the MESI/MOESI cache coherency protocol, how hardware Invalidation Queues operate, why unaligned atomics trigger catastrophic Global Bus Locks, and how Read-Before-CAS (TTAS) tames 16-core `compare_exchange` RFO storms.
+Located under [`common/mesi_coherency/`](common/mesi_coherency/) and [`episodes/high_performance/09_mesi_and_atomics/`](episodes/high_performance/09_mesi_and_atomics/), this module anchors multi-core cache coherency inside a realistic **`HttpRouter::handle_request`** service on **AMD Ryzen 9 9950X** (`16` cores / dual `CCD`) to show why "lock-free" atomics collapse under contention and how Envoy, Linux, and `tcmalloc` fix them:
 
-### Microarchitectural Fundamentals
+### Microarchitectural Fundamentals & Production Patterns
 
-1. **MESI / MOESI Coherency & Request For Ownership (RFO):**
-   - **Shared (`S`):** Up to 16 cores can simultaneously cache and read a 64-byte line at L1D speed (`0.23 ns/op`, `69.60 G ops/s` aggregate) with **zero interconnect broadcasts**.
-   - **Exclusive (`E`) $\rightarrow$ Modified (`M`):** A single core reading a cold line enters `Exclusive (E)` and upgrades silently to `Modified (M)` in **0 interconnect cycles**.
-   - **Shared (`S`) $\rightarrow$ Modified (`M`):** Writing to a shared line (`fetch_add`) broadcasts a **Request For Ownership (RFO)** across the L3 ring and Infinity Fabric (GMI3), invalidating all 15 peer cores (`S` $\rightarrow$ `I`).
-2. **Hardware Invalidation Queues ("The Monday 8:01 AM Inbox"):**
-   - Cores immediately enqueue incoming `INV` probes into a hardware **Invalidation Queue** and fire an instant `INV-ACK` without stalling the local L1D port, draining the queue on `std::memory_order_acquire`.
-3. **The Split-Lock Trap (`#pragma pack(1)` Straddling a 64-Byte Boundary):**
-   - Placing an 8-byte `std::atomic<uint64_t>` at byte offset 60 straddles Cache Line A (`bytes 60..63`) and Cache Line B (`bytes 64..67`), forcing a **Global Bus Lock** (`795.96 ns/op` vs `3.67 ns/op` — **214x slower!**).
-4. **The `compare_exchange` RFO Storm & Read-Before-CAS (TTAS):**
-   - On x86-64, `lock cmpxchg` demands `Modified (M)` ownership **before** comparing. Under 16-core contention, failing threads flood the bus with RFOs. Spinning on `load(std::memory_order_relaxed)` + `_mm_pause()` keeps waiting cores in `Shared (S)` inside L1D (`130.7M L1-dcache-loads`).
+1. **MESI / MOESI Coherency, Topology & Request For Ownership (RFO):**
+   - **Shared (`S`) Read Scaling:** Up to 16 cores simultaneously read a 64-byte line at L1D speed (**`0.20–0.24 ns/load`**, **`69.25 G loads/s`** aggregate) with **zero interconnect RFO traffic**.
+   - **CCD Topology (`Intra-CCD` vs. `Cross-CCD`):** 2-core `fetch_add` ping-pong runs at **`11.32 ns/RMW`** inside CCD 0 (shared 32 MiB L3) vs. **`15.50 ns/RMW`** (`1.37x` slower) across the Infinity Fabric (GMI3) between CCD 0 and CCD 1.
+2. **Global Telemetry Counters & Trace IDs (`fetch_add(1, relaxed)`):**
+   - Even `std::memory_order_relaxed` emits `lock xadd` on x86-64, collapsing from **`3.67 ns/op`** (1T) to **`114.81 ns/op`** (16T, `0.013 IPC`, `52.4%` cache misses).
+   - **Production Fix 1A (`ShardedCounter<64>`):** `alignas(64)` per-core sharded counters hit **`3.85 ns/op` (`4.16 G ops/s` — `28.4x` faster)**.
+   - **Production Fix 1B (`BatchedIdGenerator<64>`):** Leasing 64 IDs per `fetch_add(64)` hits **`4.79 ns/op` (`3.34 G ops/s` — `22.8x` faster)**.
+3. **Contended Buffer Pool (`compare_exchange_weak`) & `ThreadMagazine<32>`:**
+   - On x86-64, even a *failed* `lock cmpxchg` demands `Modified (M)` ownership before comparing, stalling 16 cores at **`3,529 ns`** (`4.53 M ops/s`). `_mm_pause()` + relaxed `Shared (S)` read backoff improves this to **`1,914 ns`** (`1.84x`), while a `tcmalloc`-style **`ThreadMagazine<32>`** leaps to **`81.8 ns/op` per-thread / `4.76 ns/op` aggregate (`195.59 M ops/s` — `43.1x` faster)**.
+4. **Zero-Copy `#pragma pack(1)` Wire Header Split Lock (`std::atomic_ref` at Byte Offset `60`):**
+   - Straddling two 64-byte cache lines (`Bytes 60..63` and `64..67`) triggers a global interconnect **Bus Lock** (**`864.79 ns/op`** vs. `3.70–3.71 ns/op` aligned — **`215x` slower!**), caught at compile time via `static_assert(offsetof(WireHeader, seq_num) % std::atomic_ref<uint64_t>::required_alignment == 0)`.
 
 ### Running Episode 09 Tests & Benchmarks
 
@@ -594,28 +601,27 @@ bazel test //common/mesi_coherency:mesi_coherency_test
 bazel run -c opt //common/mesi_coherency:mesi_coherency_benchmark
 bazel run -c opt //episodes/high_performance/09_mesi_and_atomics:benchmark
 
-# Run Episode 09 Community Challenge
+# Run Episode 09 3-Part Production Retrofit Challenge
 bazel run -c opt //common/mesi_coherency:challenge
 bazel run -c opt //episodes/high_performance/09_mesi_and_atomics:challenge
 ```
 
 ---
 
-## 🔐 Episode 10: Locks Under the Hood (Spinlocks, TTAS, x86 `PAUSE` & Linux `futex`)
+## 🔐 Episode 10: Locks Under the Hood — Why `std::shared_mutex` Is Slower Than `std::mutex`, Seqlocks, `futex` & 64-Shard Maps
 
-Located under [`common/locks_under_the_hood/`](common/locks_under_the_hood/) and [`episodes/high_performance/10_locks_under_the_hood/`](episodes/high_performance/10_locks_under_the_hood/), this module deconstructs why a textbook 3-line C++20 `std::atomic_flag` spinlock is **3.28x slower** than `std::mutex` (`3,449 ns` wait / `215.6 ns/op` vs `1,053 ns` wait / `65.8 ns/op`), **2.78x slower** than a tuned TTAS spinlock (`1,239 ns` wait / `77.4 ns/op`), and **383x slower** under 32-thread oversubscription (`1,470,014 ns` / `1.47 ms` vs `3,841 ns`), while proving that an uncontended `std::mutex::lock()` executes in **`9.24 ns`** (`0` OS kernel syscalls — **5.0x faster** than an empty `46.5 ns` `sys_futex` syscall).
+Located under [`common/locks_under_the_hood/`](common/locks_under_the_hood/) and [`episodes/high_performance/10_locks_under_the_hood/`](episodes/high_performance/10_locks_under_the_hood/) ([Live Godbolt Assembly](https://godbolt.org/z/vxdcdefxd)), this module traces what C++20 synchronization primitives actually compile to on **AMD Ryzen 9 9950X** (`16` cores / `32` threads):
 
 ### Microarchitectural & OS Kernel Fundamentals
 
-1. **The 3-Line Test-and-Set (`TAS`) Spinlock Trap (`lock xchg`):**
-   - `while (flag.test_and_set(std::memory_order_acquire))` compiles to `xchg` on x86-64, which asserts an implicit hardware `LOCK` prefix.
-   - Even when the lock is already `1` and `xchg` overwrites `1` with `1`, the cache controller broadcasts a MESI Request For Ownership (**RFO**) demanding `Modified (M)` state (`0.03 IPC`, `3.92M` L1D cache misses), starving the lock holder's Store Buffer when it tries to write `0` on `unlock()`.
-2. **Test-and-Test-and-Set (`TTAS`) & x86 `PAUSE` (`_mm_pause()` / `F3 90`):**
-   - Spinning on `locked.load(std::memory_order_relaxed)` keeps all 15 waiting cores in the MESI **`Shared (S)`** state (`0.0 GB/s` interconnect traffic), dropping 16-core wait latency from `3,449 ns` to `1,276 ns`.
-   - Adding `_mm_pause()` (`pause` / `rep nop`) throttles speculative loop unrolling in the 448-entry **Reorder Buffer (ROB)** and Load Queue, slashing retired instructions by **4.79x** (`2.10B` -> `438M`), cutting L1D loads by **3.12x** (`805M` -> `258M`), and dropping wait latency to **`1,239 ns`** (`77.4 ns/op`).
-3. **The 3-State Linux `futex` (`SYS_futex`) & The Oversubscription Preemption Cliff:**
-   - Uncontended `std::mutex::lock()` (`pthread_mutex_lock`) executes a single Ring 3 `lock cmpxchg` (`0 -> 1`) in **`9.24 ns`** (**zero syscalls**), only transitioning to State `2` and calling `syscall(SYS_futex, FUTEX_WAIT_PRIVATE, 2)` under contention.
-   - When 32 active threads run on 16 physical cores, OS scheduler preemption of the lock holder causes pure userspace spinlocks to collapse to **`960,057 ns` – `1,470,014 ns`** (`0.96 ms` – `1.47 ms`), whereas `AdaptiveFutexMutex` (`3,841 ns`) and `std::mutex` (`5,197 ns`) finish **283x–383x faster**.
+1. **Workload A (`99%` Read / `1%` Write Routing Cache @ 16T — `std::shared_mutex` vs. `SeqlockRouteCache`):**
+   - `std::shared_mutex::lock_shared()` performs atomic RMW updates to a shared reader count on every read, triggering cross-core MESI RFO contention (**`973 ns` / `15.43 M ops/s`**) — **slower than exclusive `std::mutex`** (**`601 ns` / `26.37 M ops/s`**, `1.62x` faster).
+   - A tear-free Linux-kernel-style **`SeqlockRouteCache`** executes zero reader atomic writes and keeps the cache line in MESI **`Shared (S)`**, reaching **`24.4 ns` (`1.55 ns/op` agg / `645.60 M ops/s` — `39.9x` faster)**.
+2. **Uncontended Ring 3 Fast Path vs. `SYS_futex` (`1` Thread):**
+   - Uncontended `std::mutex` (**`9.73 ns`**), `RawFutexMutex` (**`8.46 ns`**), and C++20 `std::atomic::wait` (`Cpp20AtomicWaitLock`, **`8.45 ns`**) execute a single Ring 3 `lock cmpxchg` (`0 -> 1 -> 0`) with **zero syscalls** — **`4.8x` faster** than an empty `48.80 ns` `SYS_futex` syscall.
+3. **Workload B (`16T` Contention, `32T` Oversubscription & `ShardedHashMap<64>`):**
+   - A 3-line `NaiveTASLock` (`lock xchg`) stalls 16 cores at **`3,231 ns` (`5.19 M ops/s`, `0.017 IPC`, `76.5%` cache misses)** — **`2.99x` slower** than `std::mutex` (**`982 ns` / `15.51 M ops/s`**). Adding `_mm_pause()` in `TTASPauseLock` cuts retired spin instructions **`20x`** (`4.12B` $\rightarrow$ `201M`), while `AdaptiveFutexMutex` (`915 ns` @ 16T) and `std::mutex` (`1,901 ns` @ 32T) survive 32-thread oversubscription **`3.9x–4.1x` faster** than pure spinlocks (`5,651–7,592 ns`).
+   - Partitioning contention across `alignas(64)` buckets in **`ShardedHashMap<64>`** delivers **`250 ns` (`63.99 M ops/s`)** at 16T (**`12.9x` faster** than Naive TAS / `4.1x` over `std::mutex`) and **`528 ns` (`57.31 M ops/s`)** at 32T (**`14.4x` faster** than Naive TAS).
 
 ### Running Episode 10 Tests & Benchmarks
 
@@ -627,7 +633,7 @@ bazel test //common/locks_under_the_hood:locks_under_the_hood_test
 bazel run -c opt //common/locks_under_the_hood:locks_under_the_hood_benchmark
 bazel run -c opt //episodes/high_performance/10_locks_under_the_hood:benchmark
 
-# Run Episode 10 Community Challenge
+# Run Episode 10 3-Part Lock & Sharding Challenge
 bazel run -c opt //common/locks_under_the_hood:challenge
 bazel run -c opt //episodes/high_performance/10_locks_under_the_hood:challenge
 ```
@@ -901,6 +907,23 @@ bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -
 # Run Java 25 LTS ConcurrentHashMap suite & JEP 519 Compact Object Headers audit
 bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics -- --mode=all
 bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact -- --mode=mem_audit --label=java25_compact_jep519 --keys=1000000
+```
+
+---
+
+## 🧠 Track 2: AI & Deep Learning Systems (`episodes/ai/`)
+
+- **Episode 01 (AI) — Deep Learning Foundations & Shortcut Learning Audits ([`episodes/ai/01_deep_learning_foundations/`](episodes/ai/01_deep_learning_foundations/)):** Benchmarks hierarchical depth compression (`15.4x` fewer parameters/FLOPs and `4.53x` faster GPU execution on RTX 5060 Ti) alongside a Grad-CAM Husky vs. Wolf shortcut learning audit (`>81%` gradient attention on snow background).
+- **Episode 02 (AI) — How AI Actually Learns ([`episodes/ai/02_how_ai_learns/`](episodes/ai/02_how_ai_learns/)):** Pairs C++20 Google Benchmarks (`BM_Backprop_ReverseMode_OW` **`3,988x` faster** than finite differences; tiled mini-batch GEMM **`2.47x`** faster than batch-1 GEMV; fused Bias+ReLU **`2.0x`** faster) with PyTorch CUDA scripts auditing training VRAM activation caching (`36.5x`), Kaiming initialization, vanishing gradients vs. residual skip connections, and momentum in narrow ravines.
+
+```bash
+# Run AI Episode 02 C++20 Google Benchmark & Challenge
+bazel run -c opt //episodes/ai/02_how_ai_learns:benchmark
+bazel run -c opt //episodes/ai/02_how_ai_learns:challenge
+
+# Run AI Episode 01 & 02 PyTorch verification scripts
+python3 episodes/ai/01_deep_learning_foundations/benchmark_depth_reduction.py
+python3 episodes/ai/02_how_ai_learns/vram_activation_benchmark.py
 ```
 
 ---
