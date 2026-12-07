@@ -85,9 +85,10 @@ jobs:
         with:
           path: |
             ~/.cache/bazel
-          key: bazel-${{ matrix.compiler.cc }}-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-${{ github.sha }}
+            ~/.cache/bazel-repo
+          key: bazel-${{ matrix.compiler.cc }}-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'maven_install.json', '.bazelrc', '.bazelversion') }}-${{ github.sha }}
           restore-keys: |
-            bazel-${{ matrix.compiler.cc }}-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-
+            bazel-${{ matrix.compiler.cc }}-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'maven_install.json', '.bazelrc', '.bazelversion') }}-
             bazel-${{ matrix.compiler.cc }}-${{ runner.os }}-
 
       - name: Bazel Build All Targets (//...)
@@ -96,6 +97,7 @@ jobs:
           CXX: ${{ matrix.compiler.cxx }}
         run: |
           bazel build //... \
+            --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
             --verbose_failures \
@@ -108,6 +110,7 @@ jobs:
           CXX: ${{ matrix.compiler.cxx }}
         run: |
           bazel test //... \
+            --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
             --verbose_failures \
@@ -131,18 +134,22 @@ jobs:
         with:
           path: |
             ~/.cache/bazel
-          key: bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-${{ github.sha }}
+            ~/.cache/bazel-repo
+          key: bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'maven_install.json', '.bazelrc', '.bazelversion') }}-${{ github.sha }}
           restore-keys: |
-            bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion') }}-
+            bazel-java25-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'maven_install.json', '.bazelrc', '.bazelversion') }}-
             bazel-java25-${{ runner.os }}-
 
       - name: Enforce Google Java Formatting
         run: |
-          bazel run //tools:format_java -- --check
+          bazel run //tools:format_java \
+            --repository_cache=~/.cache/bazel-repo \
+            -- --check
 
       - name: Build & Test Episodes 18 & 19 under Hermetic Java 25 LTS
         run: |
           bazel build --config=java25 \
+            --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
             --verbose_failures \
@@ -150,6 +157,7 @@ jobs:
             //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact
           bazel test --config=java25 \
+            --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
             --verbose_failures \
