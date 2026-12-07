@@ -425,6 +425,36 @@ alias(
 )
 
 alias(
+    name = "ordered_maps",
+    actual = "//common/ordered_maps:ordered_maps",
+)
+
+alias(
+    name = "ordered_maps_benchmark",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:benchmark",
+)
+
+alias(
+    name = "ordered_maps_challenge",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:challenge",
+)
+
+alias(
+    name = "ordered_maps_asan_repro",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:live_iterator_invalidation_asan",
+)
+
+alias(
+    name = "ep20_java_forensics",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics",
+)
+
+alias(
+    name = "ep20_java_forensics_compact",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics_compact",
+)
+
+alias(
     name = "ai_ep02_benchmark",
     actual = "//episodes/ai/02_how_ai_learns:benchmark",
 )
