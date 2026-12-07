@@ -1423,12 +1423,10 @@ template <typename QueueT>
  * @brief Clean, idiomatic Rule-of-Zero C++20 client session struct embedding a
  *        standard `std::queue<std::uint64_t>` (which wraps `std::deque`).
  *
- * Cross-STL behavior:
- *   - GNU `libstdc++` (GCC & default Linux Clang): `_Deque_base(_Deque_base&&)`
- *     calls `_M_initialize_map(0)` and is `noexcept(false)`.
- *   - Microsoft `MSVC STL`: `deque(deque&&)` allocates a container proxy and is
- *     `noexcept(false)`.
- *   - LLVM `libc++` (macOS / iOS / Android): `deque(deque&&)` is `noexcept`.
+ * Linux `libstdc++` behavior (GCC 13 & default Clang 18 on Linux):
+ *   - `_Deque_base(_Deque_base&&)` calls `_M_initialize_map(0)` to allocate a
+ *     fresh map + 512B block for the moved-from container, so it omits
+ *     `noexcept` (`is_nothrow_move_constructible_v == false`).
  */
 struct SessionRuleOfZeroWithStdQueue {
   std::uint64_t session_id = 0;

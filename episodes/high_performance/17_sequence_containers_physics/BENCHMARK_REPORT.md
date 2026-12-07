@@ -71,17 +71,17 @@
 
 ---
 
-## Story 2: `std::deque` Across Compilers & Contiguous Ring Buffers (`C++20`, `Rust 1.91`, `Java 21 LTS`)
+## Story 2: Linux `libstdc++` `std::deque` & Contiguous Ring Buffers (`C++20`, `Rust 1.91`, `Java 21 LTS`)
 
 ### 2A — Idle Per-Connection Outbound Queue Memory Footprint (`1,000`, `10,000` & `100,000` Empty Queues)
 
-| Language / Container | `sizeof` | `::operator new` (`10K` Empty) | Isolated Footprint (`100K` Empty) | Cross-Platform / Runtime Behavior |
+| Language / Container | `sizeof` | `::operator new` (`10K` Empty) | Isolated Footprint (`100K` Empty) | Measured Linux Runtime Behavior |
 | :--- | :---: | :---: | :---: | :--- |
-| **C++20 `std::deque<OutboundMessage>` (`libstdc++`)** | **`80 B`** | **`20,001`** (`2` per empty queue) | **`+68.61 MiB` `VmRSS`** *(`~686 KiB` @ `1K`)* | Eager `64B` map + `512B` chunk when empty; `libc++` uses `0B` empty, jumps to `~400 MiB` (`4,096B` block) on 1st msg & retains spare blocks; `MSVC` uses `_Block_size = 1` (`>8B`) & holds peak blocks until `shrink_to_fit()` |
+| **C++20 `std::deque<OutboundMessage>` (`libstdc++`)** | **`80 B`** | **`20,001`** (`2` per empty queue) | **`+68.61 MiB` `VmRSS`** *(`~686 KiB` @ `1K`)* | Eager `64B` map + `512B` chunk allocated per empty queue before any message is pushed |
 | C++20 `boost::circular_buffer_space_optimized` | `56 B` | **`1`** (outer vector only) | **`+5.34 MiB` `VmRSS`** | Lazy idle allocation up to bounded max capacity *(overwrites oldest when full)* |
 | **C++20 `CompactRingDeque<OutboundMessage>`** | **`32 B`** | **`1`** (outer vector only) | **`+3.18 MiB` `VmRSS` (`21.6×` leaner)** | `0` empty allocs; dynamically grows power-of-2 ring without overwriting |
 | **Rust 1.91 `VecDeque<OutboundMessage>`** | **`32 B`** | **`0`** per queue | Outer `Vec` only (`~3.05 MiB`) | `VecDeque::new()` leaves capacity at `0` until first push; `as_slices()` enables vectored `writev` |
-| **Java 21 LTS `new ArrayDeque<>()` vs. `new ArrayList<>()`** | `24 B` obj | `100,000` `Object[17]` arrays (`88B` w/ `4B` OOPs) | **`+7.81 MiB`** vs. **`+2.67 MiB`** JVM heap | `ArrayDeque()` eagerly allocates `Object[17]` (`17 × 4B` compressed OOPs); `ArrayList()` shares static `Object[0]` |
+| **Java 21 LTS `new ArrayDeque<>()` vs. `new ArrayList<>()`** | `24 B` obj | `100,000` `Object[17]` arrays (`88B` w/ `4B` OOPs) | **`+11.08 MiB`** vs. **`+2.67 MiB`** JVM heap (`+8.41 MiB` extra) | `ArrayDeque()` eagerly allocates `Object[17]` (`17 × 4B` compressed OOPs); `ArrayList()` shares static `Object[0]` |
 
 ### 2B — `8,000,000` Steady-State FIFO Messages (Single Channel `cs=0x9328422387174739` & `1,024`-Socket Gateway Mux `cs=0xbe2d031d3124650a`)
 
@@ -103,7 +103,7 @@
 
 | Language & Session Table Variant (`N = 150,000`) | `nothrow_move` | `::operator new` Calls | Alloc Bytes | Final `cap` | GCC 13.3 | Clang 18.1 | Ingestion Throughput |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| C++ `std::vector + std::queue` (unreserved Rule-of-Zero) | **`FALSE`** *(libstdc++/MSVC)* | **`1,948,591`** | **`505.85 MiB`** | `262,144` | `182.11 ms` *(252.9 ms gbench)* | `183.03 ms` | **`0.59 – 0.82 M/s`** (`12.81M` LLC, `116.4K` faults) |
+| C++ `std::vector + std::queue` (unreserved Rule-of-Zero) | **`FALSE`** *(Linux `libstdc++`)* | **`1,948,591`** | **`505.85 MiB`** | `262,144` | `182.11 ms` *(252.9 ms gbench)* | `183.03 ms` | **`0.59 – 0.82 M/s`** (`12.81M` LLC, `116.4K` faults) |
 | C++ `std::vector + std::queue` (`.reserve(150'000)` **control**) | **`FALSE`** | **`900,001`** *(+450K move allocs)* | `230.60 MiB` | `150,000` | `51.40 ms` | `52.23 ms` | `2.87 – 2.92 M/s` |
 | C++ `std::vector + Custom Move` (missing `noexcept`) | **`FALSE`** | `1,236,448` *(+786K copy allocs)* | `198.21 MiB` | `262,144` | `41.50 ms` | `42.61 ms` | `3.52 – 3.61 M/s` |
 | **C++ `std::vector + CompactRingDeque` (`2.0×` Rule-of-Zero)** | **`true`** | **`450,019` (`-76.9%`)** | **`105.21 MiB`** | `262,144` | **`19.17 ms`** | **`20.96 ms`** | **`7.16 – 7.82 M/s` (`8.7×–9.5×` faster; `-90%` LLC, `-73%` faults)** |
