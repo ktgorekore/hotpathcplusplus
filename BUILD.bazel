@@ -355,6 +355,41 @@ alias(
 )
 
 alias(
+    name = "telemetry_wire_protocol",
+    actual = "//common/java_ring_buffer:telemetry_wire_protocol",
+)
+
+alias(
+    name = "java_ring_benchmark",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:benchmark",
+)
+
+alias(
+    name = "java_ring_cpp_parity",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:cpp_ring_parity",
+)
+
+alias(
+    name = "java_ring_cpp_ipc_consumer",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:cpp_ipc_consumer",
+)
+
+alias(
+    name = "ep18_java_forensics",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics",
+)
+
+alias(
+    name = "ep18_java_forensics_compact",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics_compact_headers",
+)
+
+alias(
+    name = "ep18_java_forensics_zgc",
+    actual = "//episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics_zgc",
+)
+
+alias(
     name = "concurrent_maps",
     actual = "//common/concurrent_maps:concurrent_maps",
 )

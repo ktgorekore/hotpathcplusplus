@@ -1,0 +1,146 @@
+# Copyright 2026 Hot Path C++ Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_java//java:defs.bzl", "java_binary", "java_library")
+load("//tools:junit5.bzl", "junit5_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# Episode 18 Java targets rely on finalized Java 25 LTS Foreign Function &
+# Memory (FFM) APIs (JEP 454, zero preview flags). They are automatically
+# enabled under `--config=java25` and gracefully skipped when building `//...`
+# under the repository's default Java 21 LTS toolchain.
+config_setting(
+    name = "java25_enabled",
+    values = {"java_language_version": "25"},
+)
+
+_REQUIRES_JAVA25 = select({
+    ":java25_enabled": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# ------------------------------------------------------------------------------
+# Java 25 LTS Targets (Build & test with --config=java25)
+# ------------------------------------------------------------------------------
+
+java_library(
+    name = "java_ring_lib",
+    srcs = glob(["java/**/*.java"]),
+    target_compatible_with = _REQUIRES_JAVA25,
+    deps = [
+        "@maven//:com_lmax_disruptor",
+        "@maven//:org_agrona_agrona",
+        "@maven//:org_hdrhistogram_HdrHistogram",
+        "@maven//:org_jctools_jctools_core",
+    ],
+)
+
+# Note: Our V0-V7 pure Java 25 rings require ZERO --add-opens/--add-exports.
+# The --add-opens/--add-exports flags below are required ONLY by the Agrona
+# 2.7.1 reference adapter (Agrona's UnsafeApi touches jdk.internal.misc.Unsafe
+# on JDK 25 — illustrating JEP 498 in action!).
+_AGRONA_REF_JVM_FLAGS = [
+    "--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED",
+    "--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED",
+]
+
+java_binary(
+    name = "java_ring_forensics",
+    jvm_flags = [
+        "--enable-native-access=ALL-UNNAMED",
+        "-Xms512m",
+        "-Xmx512m",
+        "-XX:+UseG1GC",
+    ] + _AGRONA_REF_JVM_FLAGS,
+    main_class = "com.hotpath.episode18.bench.JavaRingForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_ring_lib",
+    ],
+)
+
+java_binary(
+    name = "java_ring_forensics_compact_headers",
+    jvm_flags = [
+        "--enable-native-access=ALL-UNNAMED",
+        "-Xms512m",
+        "-Xmx512m",
+        "-XX:+UseG1GC",
+        "-XX:+UseCompactObjectHeaders",
+    ] + _AGRONA_REF_JVM_FLAGS,
+    main_class = "com.hotpath.episode18.bench.JavaRingForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_ring_lib",
+    ],
+)
+
+java_binary(
+    name = "java_ring_forensics_zgc",
+    jvm_flags = [
+        "--enable-native-access=ALL-UNNAMED",
+        "-Xms512m",
+        "-Xmx512m",
+        "-XX:+UseZGC",
+    ] + _AGRONA_REF_JVM_FLAGS,
+    main_class = "com.hotpath.episode18.bench.JavaRingForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_ring_lib",
+    ],
+)
+
+junit5_test(
+    name = "java_ring_test",
+    srcs = glob(["javatests/**/*.java"]),
+    jvm_flags = [
+        "--enable-native-access=ALL-UNNAMED",
+    ] + _AGRONA_REF_JVM_FLAGS,
+    target_compatible_with = _REQUIRES_JAVA25,
+    test_class = "com.hotpath.episode18.RingBufferEvolutionTest",
+    deps = [
+        ":java_ring_lib",
+    ],
+)
+
+# ------------------------------------------------------------------------------
+# C++20 Parity, Google Benchmark & Cross-Language Shared-Memory IPC Consumer
+# ------------------------------------------------------------------------------
+
+cc_binary(
+    name = "benchmark",
+    srcs = ["cpp/benchmark.cc"],
+    deps = [
+        "//common/java_ring_buffer:telemetry_wire_protocol",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+cc_binary(
+    name = "cpp_ring_parity",
+    srcs = ["cpp/cpp_ring_parity.cc"],
+    deps = [
+        "//common/java_ring_buffer:telemetry_wire_protocol",
+    ],
+)
+
+cc_binary(
+    name = "cpp_ipc_consumer",
+    srcs = ["cpp/cpp_ipc_consumer.cc"],
+    deps = [
+        "//common/java_ring_buffer:telemetry_wire_protocol",
+    ],
+)
