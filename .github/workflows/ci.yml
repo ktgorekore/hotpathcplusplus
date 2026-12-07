@@ -140,12 +140,13 @@ jobs:
         run: |
           bazel run //tools:format_java -- --check
 
-      - name: Build & Test Episode 19 under Hermetic Java 25 LTS
+      - name: Build & Test Episodes 18 & 19 under Hermetic Java 25 LTS
         run: |
           bazel build --config=java25 \
             --color=yes \
             --curses=no \
             --verbose_failures \
+            //episodes/high_performance/18_java_ring_buffer_from_first_principles/... \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact
           bazel test --config=java25 \
@@ -153,4 +154,6 @@ jobs:
             --curses=no \
             --verbose_failures \
             --test_output=errors \
+            //common/java_ring_buffer:cpp_ring_parity_test \
+            //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_test
