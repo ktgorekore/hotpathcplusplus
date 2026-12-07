@@ -146,7 +146,7 @@ jobs:
             --repository_cache=~/.cache/bazel-repo \
             -- --check
 
-      - name: Build & Test Episodes 18 & 19 under Hermetic Java 25 LTS
+      - name: Build & Test Episodes 18, 19 & 20 under Hermetic Java 25 LTS
         run: |
           bazel build --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
@@ -155,7 +155,9 @@ jobs:
             --verbose_failures \
             //episodes/high_performance/18_java_ring_buffer_from_first_principles/... \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics \
-            //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact
+            //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact \
+            //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics \
+            //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics_compact
           bazel test --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
@@ -163,5 +165,7 @@ jobs:
             --verbose_failures \
             --test_output=errors \
             //common/java_ring_buffer:cpp_ring_parity_test \
+            //common/ordered_maps:ordered_maps_test \
             //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test \
-            //episodes/high_performance/19_concurrent_hash_maps:java_map_test
+            //episodes/high_performance/19_concurrent_hash_maps:java_map_test \
+            //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_test

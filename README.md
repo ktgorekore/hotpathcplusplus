@@ -58,6 +58,7 @@ All episode companion benchmarks, challenges, and hardware verification suites a
 | **Episode 17** | **Sequence Containers on Real Hardware: Arrays, Linked Lists & Ring Buffers (C++20, Rust 1.91 & Java 21)** | [`episodes/high_performance/17_sequence_containers_physics/`](episodes/high_performance/17_sequence_containers_physics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 18** | **Engineering a Lock-Free Ring Buffer in Modern Java 25 — From First Principles to Bare Metal (FFM Magic Mirror & C++20 IPC)** | [`episodes/high_performance/18_java_ring_buffer_from_first_principles/`](episodes/high_performance/18_java_ring_buffer_from_first_principles/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 19** | **Concurrent Hash Maps on 16 Cores: Abseil, oneTBB, Boost, Folly, RCU & Java 25 LTS** | [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 20** | **Ordered Maps, From the CPU Up: `std::map`, `flat_map`, Cache-Line B-Trees & Java 25 LTS** | [`episodes/high_performance/20_trees_and_ordered_maps/`](episodes/high_performance/20_trees_and_ordered_maps/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 
 ### 🧠 Track 2: AI & Deep Learning Systems (`episodes/ai/`)
 
@@ -939,6 +940,41 @@ bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -
 # Run Java 25 LTS ConcurrentHashMap suite & JEP 519 Compact Object Headers audit
 bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics -- --mode=all
 bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics_compact -- --mode=mem_audit --label=java25_compact_jep519 --keys=1000000
+```
+
+---
+
+## 🌲 Episode 20: Ordered Maps, From the CPU Up (`EventWindowEngine` — C++20/23 & Java 25 LTS)
+
+Located under [`common/ordered_maps/`](common/ordered_maps/) and [`episodes/high_performance/20_trees_and_ordered_maps/`](episodes/high_performance/20_trees_and_ordered_maps/), this bare-metal macro trade-off suite, AddressSanitizer node-split UAF reproducer, Chromium-style `.text` binary-size probe, Linux `perf stat` PMU harness, and dual-compiler Zen 4 disassembly suite evolves one service (**`EventWindowEngine`**) across **three ordered designs** (`std::map` & `TreeMap` $\rightarrow$ Flat / Buffered Columnar Snapshots $\rightarrow$ Cache-Line B-Trees) in **C++20/23** and **OpenJDK 25 LTS** (Live Godbolt: [`https://godbolt.org/z/ffae7on1s`](https://godbolt.org/z/ffae7on1s)):
+
+- **Stage 0 — Macro Service Reality Filter & Envoy Maglev Sidebar:**
+  - One ordered lookup inside a `2.0 ms` RPC (`N=4,096`) takes `47.56 ns` in C++ `std::map` (`0.0024%`) and `63.47 ns` in Java 25 `TreeMap` (`0.0032%`) — leave cold once-per-request maps alone. Conversely, Envoy's **Maglev** spends a fixed `256 KiB` array to turn a `262,144`-token `RingHash` search (`88.57 ns` route / `9.77 ms` sort) into $O(1)$ routing (**`1.50 ns`**, `59x` faster; **`0.84 ms`** rebuild, `11.6x` faster).
+- **Stage 1 — Aged `2,048`-Event Window Scans (`N=524,288`) & Hardware PMU Proof:**
+  - On aged heaps, **C++ `std::map` (`111.86 µs`, `0.12 IPC`, `58.99M` `dTLB` misses)** and **Java 25 `TreeMap` (`110.56 µs`)** tie within `1.3 µs` (`~9,000 QPS/core`). Split columnar arrays reach **`0.83 µs` in C++23 `SoaFlatMap` (`1.66 IPC`, `150x` fewer `dTLB` misses)** and **`0.52 µs` in pure Java 25 `long[]` columns** (`1.93M QPS`, beating `ArrayList<ScheduledEvent>` at `5.96 µs` by `11.5x`).
+  - Live Godbolt disassembly shows GCC 13 emitting branchless `cmovb` (`19.34` vs. `30.76 ns` in `32 KiB` L1d) while Clang 18 reverts to branchy `jb` — and on `128 MiB` DDR5 DRAM, speculative `jb` wins (`281.40` vs. `328.25 ns`).
+- **Stage 2 — Live Writes, Delta+Snapshot Buffering & Cache-Line B-Trees (`N=262,144`):**
+  - Naive flat arrays stall to `12.39 µs` under `85R/15W` writes due to $O(N)$ `memmove`; **`BufferedFlatWindow`** cuts latency **`5.8x` to `2.12 µs` C++ (`4.97 µs` Java)** at `2x` merge RAM. Cache-line B-Trees deliver smooth live reads + writes at **`1x` steady RAM**: **`absl::btree_map`** (`14.93 µs` scans, **`2.24 µs`** live `85R/15W`) and pure Java 25 **`PrimitiveBPlusTree`** (**`1.97 µs`** scans `56x` faster, **`-70.8%` heap** at `31.13` vs. `106.51 MiB`, alongside `-XX:+UseCompactObjectHeaders` `JEP 519` trimming `TreeMap` **`-21.5%`** to `83.60 MiB`).
+- **Stage 3 — Redis `ZSET` Dual-Index, ASan UAF & Chromium `.text` Size:**
+  - Live ASan (`live_iterator_invalidation_asan`) proves `absl::btree_map` leaf splits trigger `heap-use-after-free` if raw handles are cached; safe 2-step `HashMap<JobId, tsKey>` + B-Tree erase beats stable `std::map` iterators **`3.84x` in C++ (`1.73` vs. `6.65 µs`)** and **`11.18x` in Java 25 (`0.63` vs. `7.01 µs`)**. Red-Black Trees still win on intrusive zero-alloc $O(1)$ unlink and Chromium-style cold `.text` footprint (**`79,816 B`** `std::map` vs. **`153,170 B`, `+91.9%`** `absl::btree_map` across 12 cold map types).
+
+### Running Episode 20 C++20/23 & Java 25 LTS Tests, Benchmarks & Probes
+
+```bash
+# Run C++20/23 GoogleTest (GCC & Clang) and Java 25 LTS JUnit 5 suites
+bazel test -c opt --config=java25 \
+  //common/ordered_maps:ordered_maps_test \
+  //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_test
+CC=clang CXX=clang++ bazel test -c opt //common/ordered_maps:ordered_maps_test
+
+# Run Google Benchmarks, bare-metal macro challenge & ASan / Chromium .text probes
+bazel run -c opt //episodes/high_performance/20_trees_and_ordered_maps:benchmark -- --benchmark_min_time=0.20s
+bazel run -c opt //episodes/high_performance/20_trees_and_ordered_maps:challenge -- --mode=window_scans
+bazel run -c opt --copt=-fsanitize=address --linkopt=-fsanitize=address --copt=-g \
+  //episodes/high_performance/20_trees_and_ordered_maps:live_iterator_invalidation_asan -- --mode=absl_btree
+
+# Run Java 25 LTS macro suite & JEP 519 Compact Object Headers audit
+bazel run -c opt --config=java25 //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics_compact -- --mode=macro_suite
 ```
 
 ---
