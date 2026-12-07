@@ -15,9 +15,9 @@
 /**
  * @file benchmark.cc
  * @brief Google Benchmark suite for Episode 19 ("Concurrent Hash Maps on 16
- *        Cores") across `CloudEdgeGateway` Story 1 (Uniform & YCSB Zipfian
- *        `s = 0.99` `95R/5W`), Story 2 (`50R/25I/25E` Session Eviction Churn),
- *        and Story 3 (`RcuSnapshotDirectory` & `ShardPerCoreSessionEngine`).
+ *        Cores") across `CloudEdgeGateway` Workflow 1 (Read-Through
+ *        `RoutePolicyCache`), Workflow 2 (Per-Node `ConnectionRateTable`
+ *        Churn), and Workflow 4 (`ShardPerCoreConnectionEngine`).
  */
 
 #include "benchmark/benchmark.h"
@@ -34,12 +34,12 @@ namespace hotpath::episode19 {
 namespace {
 
 constexpr std::size_t kBenchPolicyKeys = 262144;
-constexpr std::size_t kBenchSessionKeys = 262144;
+constexpr std::size_t kBenchConnectionKeys = 262144;
 constexpr std::size_t kTraceBatchSize = 4096;
 constexpr std::size_t kMaxBenchThreads = 16;
 
 /**
- * @brief Thread-safe lazy-initialized Story 1 policy map and trace bundle
+ * @brief Thread-safe lazy-initialized `RoutePolicyCache` map and trace bundle
  *        shared across Google Benchmark worker threads.
  * @tparam MapT Concurrent policy map adapter under test.
  * @tparam Skew Key skew regime for pre-generated trace operations.
@@ -51,27 +51,30 @@ struct PolicySharedState {
   std::vector<std::vector<PolicyTraceOp>> traces;
 
   /**
-   * @brief Populates the aged policy map and traces exactly once before timing.
+   * @brief Populates the aged policy cache and traces once before timing.
    */
   void EnsureInit() {
     std::call_once(init_flag, [this]() {
       map = std::make_unique<MapT>(kBenchPolicyKeys * 2);
       PopulateAgedPolicyMap(*map, kBenchPolicyKeys, /*age_heap=*/true);
+      const std::uint32_t write_pct =
+          (Skew == KeySkewMode::kHotRoute25Pct) ? 1U : 5U;
       traces = BuildPolicyTraces(kMaxBenchThreads, kTraceBatchSize,
-                                 kBenchPolicyKeys, Skew, 5);
+                                 kBenchPolicyKeys, Skew, write_pct);
     });
   }
 };
 
 /**
- * @brief Google Benchmark measuring Story 1 `95R/5W` tenant feature-flag &
- *        rate-policy throughput across pinned worker threads.
+ * @brief Google Benchmark measuring read-through `RoutePolicyCache` throughput
+ *        across pinned worker threads.
  * @tparam MapT Concurrent policy map adapter under test.
- * @tparam Skew Key skew regime (`kUniform`, `kZipfian099`, or viral surge).
+ * @tparam Skew Key skew regime (`kUniform`, `kZipfian099`, or
+ * `kHotRoute25Pct`).
  * @param state Google Benchmark thread state and iteration driver.
  */
 template <typename MapT, KeySkewMode Skew>
-void BM_PolicyDirectory(benchmark::State& state) {
+void BM_RoutePolicyCache(benchmark::State& state) {
   static PolicySharedState<MapT, Skew> shared;
   shared.EnsureInit();
   PinCurrentThreadToCpu(state.thread_index());
@@ -87,9 +90,9 @@ void BM_PolicyDirectory(benchmark::State& state) {
     ++idx;
     if (op.kind == TraceOpKind::kRead) {
       shared.map->ReadVisit(
-          op.key, [&](const FeaturePolicyValue& v) { sink ^= v.Digest(); });
+          op.key, [&](const RoutePolicyValue& v) { sink ^= v.Digest(); });
     } else {
-      FeaturePolicyValue v = MakePolicyValue(op.new_rps);
+      RoutePolicyValue v = MakePolicyValue(op.new_rps);
       v.rate_limit_rps = op.new_rps;
       shared.map->Upsert(op.key, v);
       sink ^= op.new_rps;
@@ -100,40 +103,40 @@ void BM_PolicyDirectory(benchmark::State& state) {
 }
 
 /**
- * @brief Thread-safe lazy-initialized Story 2 session cache and churn trace
+ * @brief Thread-safe lazy-initialized `ConnectionRateTable` and churn trace
  *        bundle shared across Google Benchmark worker threads.
- * @tparam MapT Concurrent session map adapter under test.
+ * @tparam MapT Concurrent connection map adapter under test.
  * @tparam Skew Key skew regime for pre-generated trace operations.
  */
 template <typename MapT, KeySkewMode Skew>
-struct SessionSharedState {
+struct ConnectionSharedState {
   std::once_flag init_flag;
   std::unique_ptr<MapT> map;
-  std::vector<std::vector<SessionTraceOp>> traces;
+  std::vector<std::vector<ConnectionTraceOp>> traces;
 
   /**
-   * @brief Populates the aged session cache and traces once before timing.
+   * @brief Populates the aged connection table and traces once before timing.
    */
   void EnsureInit() {
     std::call_once(init_flag, [this]() {
-      map = std::make_unique<MapT>(kBenchSessionKeys * 2);
-      PopulateAgedSessionMap(*map, kBenchSessionKeys, /*age_heap=*/true);
-      traces = BuildSessionChurnTraces(kMaxBenchThreads, kTraceBatchSize,
-                                       kBenchSessionKeys, Skew);
+      map = std::make_unique<MapT>(kBenchConnectionKeys * 2);
+      PopulateAgedConnectionMap(*map, kBenchConnectionKeys, /*age_heap=*/true);
+      traces = BuildConnectionChurnTraces(kMaxBenchThreads, kTraceBatchSize,
+                                          kBenchConnectionKeys, Skew);
     });
   }
 };
 
 /**
- * @brief Google Benchmark measuring Story 2 `50R/25I/25E` active session
- *        eviction churn across pinned worker threads.
- * @tparam MapT Concurrent session map adapter under test.
+ * @brief Google Benchmark measuring per-node `ConnectionRateTable` churn across
+ *        pinned worker threads.
+ * @tparam MapT Concurrent connection map adapter under test.
  * @tparam Skew Key skew regime.
  * @param state Google Benchmark thread state and iteration driver.
  */
 template <typename MapT, KeySkewMode Skew>
-void BM_SessionChurn(benchmark::State& state) {
-  static SessionSharedState<MapT, Skew> shared;
+void BM_ConnectionRateChurn(benchmark::State& state) {
+  static ConnectionSharedState<MapT, Skew> shared;
   shared.EnsureInit();
   PinCurrentThreadToCpu(state.thread_index());
 
@@ -149,17 +152,17 @@ void BM_SessionChurn(benchmark::State& state) {
     switch (op.kind) {
       case TraceOpKind::kRead:
         shared.map->ReadVisit(
-            op.key, [&](const SessionState& s) { sink ^= s.Digest(); });
+            op.key, [&](const ConnectionRateState& c) { sink ^= c.Digest(); });
         break;
-      case TraceOpKind::kUpdateQuotaInPlace:
-        shared.map->UpdateInPlace(op.key, [&](SessionState& s) {
-          if (s.quota_remaining > 0) --s.quota_remaining;
-          ++s.requests_served;
-          sink ^= s.quota_remaining;
+      case TraceOpKind::kUpdateTokensInPlace:
+        shared.map->UpdateInPlace(op.key, [&](ConnectionRateState& c) {
+          if (c.tokens_remaining > 0) --c.tokens_remaining;
+          ++c.packets_forwarded;
+          sink ^= c.tokens_remaining;
         });
         break;
       case TraceOpKind::kUpsert:
-        shared.map->Upsert(op.key, MakeSessionValue(op.arg));
+        shared.map->Upsert(op.key, MakeConnectionValue(op.arg));
         sink ^= 1ULL;
         break;
       case TraceOpKind::kErase:
@@ -172,28 +175,28 @@ void BM_SessionChurn(benchmark::State& state) {
 }
 
 /**
- * @brief Thread-safe lazy-initialized state for Story 3 key-affine
- *        `ShardPerCoreSessionEngine` benchmarking.
+ * @brief Thread-safe lazy-initialized state for key-affine
+ *        `ShardPerCoreConnectionEngine` benchmarking.
  */
 struct ShardPerCoreBenchState {
   std::once_flag init_flag;
-  std::unique_ptr<ShardPerCoreSessionEngine> engine;
-  std::vector<std::vector<SessionTraceOp>> affine_traces;
+  std::unique_ptr<ShardPerCoreConnectionEngine> engine;
+  std::vector<std::vector<ConnectionTraceOp>> affine_traces;
 
   /**
    * @brief Seeds per-core partitions and builds key-affine traces once.
    */
   void EnsureInit() {
     std::call_once(init_flag, [this]() {
-      engine = std::make_unique<ShardPerCoreSessionEngine>(
-          kMaxBenchThreads, kBenchSessionKeys * 2);
-      for (std::size_t i = 0; i < kBenchSessionKeys; ++i) {
-        engine->SeedInitial(MakeSessionKey(i), MakeSessionValue(i));
+      engine = std::make_unique<ShardPerCoreConnectionEngine>(
+          kMaxBenchThreads, kBenchConnectionKeys * 2);
+      for (std::size_t i = 0; i < kBenchConnectionKeys; ++i) {
+        engine->SeedInitial(MakeConnectionKey(i), MakeConnectionValue(i));
       }
       affine_traces.assign(kMaxBenchThreads, {});
-      auto raw =
-          BuildSessionChurnTraces(kMaxBenchThreads, kTraceBatchSize * 2,
-                                  kBenchSessionKeys, KeySkewMode::kUniform);
+      auto raw = BuildConnectionChurnTraces(
+          kMaxBenchThreads, kTraceBatchSize * 2, kBenchConnectionKeys,
+          KeySkewMode::kUniform);
       for (const auto& vec : raw) {
         for (const auto& op : vec) {
           const std::size_t owner = engine->OwnerCore(op.key);
@@ -213,11 +216,11 @@ struct ShardPerCoreBenchState {
 };
 
 /**
- * @brief Benchmark: Key-Affine Shard-Per-Core Session Cache (zero locks, zero
- *        atomics when ingress routes keys directly to owner core).
+ * @brief Benchmark: Key-Affine Shard-Per-Core Connection Table (zero locks,
+ *        zero atomics when NIC/RSS routes connections to their owner core).
  * @param state Google Benchmark thread state and iteration driver.
  */
-void BM_SessionChurn_ShardPerCoreKeyAffine(benchmark::State& state) {
+void BM_ConnectionChurn_ShardPerCoreKeyAffine(benchmark::State& state) {
   static ShardPerCoreBenchState shared;
   shared.EnsureInit();
   PinCurrentThreadToCpu(state.thread_index());
@@ -236,87 +239,84 @@ void BM_SessionChurn_ShardPerCoreKeyAffine(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 
-// Story 1: Zipfian s=0.99 Read-Heavy (95R / 5W) Scaling Across 1, 8, 16T
-using StdSharedPolicy =
-    StdUnorderedSharedMutexMap<TenantPolicyKey, FeaturePolicyValue>;
+// Focused Contender Set Across Workflows 1, 2, 3 & 4
 using AbslSharedPolicy =
-    LockedAbslFlatMap<TenantPolicyKey, FeaturePolicyValue, true>;
+    LockedAbslFlatMap<RoutePolicyKey, RoutePolicyValue, true>;
 using Shard256Policy =
-    ShardedAbslFlatMap<TenantPolicyKey, FeaturePolicyValue, 256, false>;
+    ShardedAbslFlatMap<RoutePolicyKey, RoutePolicyValue, 256, false>;
 using TbbChmPolicy =
-    TbbConcurrentHashMapAdapter<TenantPolicyKey, FeaturePolicyValue>;
+    TbbConcurrentHashMapAdapter<RoutePolicyKey, RoutePolicyValue>;
 using BoostFlatPolicy =
-    BoostConcurrentFlatMapAdapter<TenantPolicyKey, FeaturePolicyValue>;
-using FollyBucketPolicy =
-    FollyConcurrentHashMapAdapter<TenantPolicyKey, FeaturePolicyValue, false>;
+    BoostConcurrentFlatMapAdapter<RoutePolicyKey, RoutePolicyValue>;
 using FollySimdPolicy =
-    FollyConcurrentHashMapAdapter<TenantPolicyKey, FeaturePolicyValue, true>;
+    FollyConcurrentHashMapAdapter<RoutePolicyKey, RoutePolicyValue>;
 
-BENCHMARK(BM_PolicyDirectory<StdSharedPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<AbslSharedPolicy, KeySkewMode::kZipfian099>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<AbslSharedPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<Shard256Policy, KeySkewMode::kZipfian099>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<Shard256Policy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<BoostFlatPolicy, KeySkewMode::kZipfian099>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<TbbChmPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<FollySimdPolicy, KeySkewMode::kZipfian099>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<BoostFlatPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<BoostFlatPolicy, KeySkewMode::kHotRoute25Pct>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<FollyBucketPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<FollySimdPolicy, KeySkewMode::kHotRoute25Pct>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_PolicyDirectory<FollySimdPolicy, KeySkewMode::kZipfian099>)
+BENCHMARK(BM_RoutePolicyCache<TbbChmPolicy, KeySkewMode::kHotRoute25Pct>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
 
-// Story 2: High-Churn Session Cache (50R / 25I / 25E) Scaling
-using Shard256Session = ShardedAbslFlatMap<std::uint64_t, SessionState, 256>;
-using TbbChmSession = TbbConcurrentHashMapAdapter<std::uint64_t, SessionState>;
-using BoostFlatSession =
-    BoostConcurrentFlatMapAdapter<std::uint64_t, SessionState>;
-using FollySimdSession =
-    FollyConcurrentHashMapAdapter<std::uint64_t, SessionState, true>;
+using Shard256Conn =
+    ShardedAbslFlatMap<std::uint64_t, ConnectionRateState, 256>;
+using TbbChmConn =
+    TbbConcurrentHashMapAdapter<std::uint64_t, ConnectionRateState>;
+using BoostFlatConn =
+    BoostConcurrentFlatMapAdapter<std::uint64_t, ConnectionRateState>;
+using FollySimdConn =
+    FollyConcurrentHashMapAdapter<std::uint64_t, ConnectionRateState>;
 
-BENCHMARK(BM_SessionChurn<Shard256Session, KeySkewMode::kUniform>)
+BENCHMARK(BM_ConnectionRateChurn<Shard256Conn, KeySkewMode::kUniform>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_SessionChurn<TbbChmSession, KeySkewMode::kUniform>)
+BENCHMARK(BM_ConnectionRateChurn<TbbChmConn, KeySkewMode::kUniform>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_SessionChurn<BoostFlatSession, KeySkewMode::kUniform>)
+BENCHMARK(BM_ConnectionRateChurn<BoostFlatConn, KeySkewMode::kUniform>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_SessionChurn<FollySimdSession, KeySkewMode::kUniform>)
+BENCHMARK(BM_ConnectionRateChurn<FollySimdConn, KeySkewMode::kUniform>)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)
     ->UseRealTime();
-BENCHMARK(BM_SessionChurn_ShardPerCoreKeyAffine)
+BENCHMARK(BM_ConnectionChurn_ShardPerCoreKeyAffine)
     ->Threads(1)
     ->Threads(8)
     ->Threads(16)

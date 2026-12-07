@@ -14,10 +14,14 @@
 
 /**
  * @file live_concurrency_traps.cc
- * @brief Reproducible production concurrency API hazards for Episode 19 IDE
- *        walkthroughs (`tbb::accessor` two-key rotation deadlock vs. canonical
- *        lock ordering vs. `boost::concurrent_flat_map::visit` single-lock
- *        closures, plus `tbb::concurrent_unordered_map::unsafe_erase` hazard).
+ * @brief Reproducible QUIC connection-migration deadlock in handle-locked maps
+ *        (`tbb::concurrent_hash_map::accessor`) vs. canonical key ordering
+ *        (`std::minmax`) and Boost's handle-free closure visitation
+ *        (`boost::concurrent_flat_map::visit`).
+ *
+ * Models RFC 9000 QUIC / HTTP/3 connection migration when a mobile client
+ * switches networks (Wi-Fi -> 5G) on the same edge gateway node, migrating
+ * in-flight stream flow-control credits from `old_conn_id` to `new_conn_id`.
  */
 
 #include <algorithm>
@@ -47,43 +51,45 @@ ABSL_FLAG(int, timeout_ms, 350,
 namespace hotpath::episode19 {
 namespace {
 
-using TbbSessionMap =
-    oneapi::tbb::concurrent_hash_map<std::uint64_t, SessionState>;
-using BoostSessionMap = boost::concurrent_flat_map<std::uint64_t, SessionState>;
+using TbbConnectionMap =
+    oneapi::tbb::concurrent_hash_map<std::uint64_t, ConnectionRateState>;
+using BoostConnectionMap =
+    boost::concurrent_flat_map<std::uint64_t, ConnectionRateState>;
 
 /**
  * @brief Demonstrates how holding two `tbb::concurrent_hash_map::accessor`
- *        guards (`acc_from`, `acc_to`) in caller argument order passes single-
- *        threaded unit tests yet deadlocks under concurrent bidirectional
- *        session token rotations `(K_a -> K_b)` and `(K_b -> K_a)`.
+ *        guards (`acc_old`, `acc_new`) during QUIC connection migration passes
+ *        single-threaded unit tests yet deadlocks when concurrent retry packets
+ *        migrate overlapping connection pairs in opposite order.
  * @param timeout_ms Maximum watchdog wait in milliseconds before declaring a
  *        circular lock-order deadlock.
  * @return Process exit code (`0` when demo finishes or detects deadlock).
  */
 int RunTbbTwoAccessorDeadlockDemo(int timeout_ms) {
-  TbbSessionMap sessions(64);
+  TbbConnectionMap connections(64);
   constexpr std::uint64_t kPool = 8;
   for (std::uint64_t i = 0; i < kPool; ++i) {
-    TbbSessionMap::accessor acc;
-    sessions.insert(acc, MakeSessionKey(i));
-    acc->second = MakeSessionValue(i);
-    acc->second.quota_remaining = 10000;
+    TbbConnectionMap::accessor acc;
+    connections.insert(acc, MakeConnectionKey(i));
+    acc->second = MakeConnectionValue(i);
+    acc->second.tokens_remaining = 10000;
   }
 
   // Single-threaded unit test check: succeeds cleanly!
   {
-    TbbSessionMap::accessor acc_from, acc_to;
-    if (sessions.find(acc_from, MakeSessionKey(0)) &&
-        sessions.find(acc_to, MakeSessionKey(1))) {
-      acc_from->second.quota_remaining -= 10;
-      acc_to->second.quota_remaining += 10;
+    TbbConnectionMap::accessor acc_old, acc_new;
+    if (connections.find(acc_old, MakeConnectionKey(0)) &&
+        connections.find(acc_new, MakeConnectionKey(1))) {
+      acc_old->second.tokens_remaining -= 10;
+      acc_new->second.tokens_remaining += 10;
     }
   }
   absl::PrintF(
-      "[UnitCheck] Single-threaded 2-accessor session quota transfer: PASS\n");
+      "[UnitCheck] Single-threaded 2-accessor QUIC stream credit migration: "
+      "PASS\n");
   std::fflush(stdout);
 
-  // Multi-threaded bidirectional rotation: deadlocks on lock-order inversion!
+  // Multi-threaded overlapping migrations: deadlocks on lock-order inversion!
   std::atomic<bool> stop{false};
   std::atomic<std::uint64_t> completed_ops{0};
   constexpr int kThreads = 8;
@@ -95,17 +101,18 @@ int RunTbbTwoAccessorDeadlockDemo(int timeout_ms) {
     workers.emplace_back([&, t]() {
       std::uint64_t iter = 0;
       while (!stop.load(std::memory_order_relaxed) && iter < 50000) {
-        const std::uint64_t a = MakeSessionKey((iter + t) % kPool);
-        const std::uint64_t b = MakeSessionKey((iter + t + 1) % kPool);
-        const std::uint64_t src = ((t & 1) == 0) ? a : b;
-        const std::uint64_t dst = ((t & 1) == 0) ? b : a;
+        const std::uint64_t a = MakeConnectionKey((iter + t) % kPool);
+        const std::uint64_t b = MakeConnectionKey((iter + t + 1) % kPool);
+        const std::uint64_t old_conn = ((t & 1) == 0) ? a : b;
+        const std::uint64_t new_conn = ((t & 1) == 0) ? b : a;
 
-        // BUG: Acquiring two exclusive node locks without a global key order!
-        TbbSessionMap::accessor acc_src, acc_dst;
-        if (sessions.find(acc_src, src) && sessions.find(acc_dst, dst)) {
-          if (acc_src->second.quota_remaining > 0) {
-            --acc_src->second.quota_remaining;
-            ++acc_dst->second.quota_remaining;
+        // BUG: Acquiring two exclusive node locks in caller argument order!
+        TbbConnectionMap::accessor acc_old, acc_new;
+        if (connections.find(acc_old, old_conn) &&
+            connections.find(acc_new, new_conn)) {
+          if (acc_old->second.tokens_remaining > 0) {
+            --acc_old->second.tokens_remaining;
+            ++acc_new->second.tokens_remaining;
           }
         }
         completed_ops.fetch_add(1, std::memory_order_relaxed);
@@ -134,12 +141,11 @@ int RunTbbTwoAccessorDeadlockDemo(int timeout_ms) {
 
   if (finished_threads.load(std::memory_order_acquire) < kThreads) {
     absl::PrintF(
-        "[DEADLOCK DETECTED] 8 threads froze after %llu quota transfers "
+        "[DEADLOCK DETECTED] 8 threads froze after %llu stream migrations "
         "(circular wait on tbb::concurrent_hash_map::accessor locks)!\n",
         static_cast<unsigned long long>(
             completed_ops.load(std::memory_order_relaxed)));
     std::fflush(stdout);
-    // Exit process cleanly without invoking destructors of deadlocked threads.
     std::_Exit(0);
   }
 
@@ -149,18 +155,18 @@ int RunTbbTwoAccessorDeadlockDemo(int timeout_ms) {
 }
 
 /**
- * @brief Fixes the TBB two-accessor rotation by enforcing strict canonical key
- *        ordering (`std::minmax(src, dst)`) before acquiring locks.
+ * @brief Fixes the TBB two-accessor connection migration by enforcing canonical
+ *        key ordering (`std::minmax(old_conn, new_conn)`) before locking.
  */
 void RunTbbCanonicalOrderedFix() {
-  TbbSessionMap sessions(64);
+  TbbConnectionMap connections(64);
   constexpr std::uint64_t kPool = 8;
   std::uint64_t initial_total = 0;
   for (std::uint64_t i = 0; i < kPool; ++i) {
-    TbbSessionMap::accessor acc;
-    sessions.insert(acc, MakeSessionKey(i));
-    acc->second = MakeSessionValue(i);
-    acc->second.quota_remaining = 10000;
+    TbbConnectionMap::accessor acc;
+    connections.insert(acc, MakeConnectionKey(i));
+    acc->second = MakeConnectionValue(i);
+    acc->second.tokens_remaining = 10000;
     initial_total += 10000;
   }
 
@@ -172,23 +178,23 @@ void RunTbbCanonicalOrderedFix() {
   for (int t = 0; t < kThreads; ++t) {
     workers.emplace_back([&, t]() {
       for (std::size_t iter = 0; iter < kOpsPerThread; ++iter) {
-        const std::uint64_t a = MakeSessionKey((iter + t) % kPool);
-        const std::uint64_t b = MakeSessionKey((iter + t + 1) % kPool);
-        const std::uint64_t src = ((t & 1) == 0) ? a : b;
-        const std::uint64_t dst = ((t & 1) == 0) ? b : a;
-        if (src == dst) continue;
+        const std::uint64_t a = MakeConnectionKey((iter + t) % kPool);
+        const std::uint64_t b = MakeConnectionKey((iter + t + 1) % kPool);
+        const std::uint64_t old_conn = ((t & 1) == 0) ? a : b;
+        const std::uint64_t new_conn = ((t & 1) == 0) ? b : a;
+        if (old_conn == new_conn) continue;
 
-        const auto [first_k, second_k] = std::minmax(src, dst);
-        TbbSessionMap::accessor acc_first, acc_second;
-        if (sessions.find(acc_first, first_k) &&
-            sessions.find(acc_second, second_k)) {
+        const auto [first_k, second_k] = std::minmax(old_conn, new_conn);
+        TbbConnectionMap::accessor acc_first, acc_second;
+        if (connections.find(acc_first, first_k) &&
+            connections.find(acc_second, second_k)) {
           auto& from_state =
-              (src == first_k) ? acc_first->second : acc_second->second;
+              (old_conn == first_k) ? acc_first->second : acc_second->second;
           auto& to_state =
-              (src == first_k) ? acc_second->second : acc_first->second;
-          if (from_state.quota_remaining > 0) {
-            --from_state.quota_remaining;
-            ++to_state.quota_remaining;
+              (old_conn == first_k) ? acc_second->second : acc_first->second;
+          if (from_state.tokens_remaining > 0) {
+            --from_state.tokens_remaining;
+            ++to_state.tokens_remaining;
           }
         }
       }
@@ -201,14 +207,14 @@ void RunTbbCanonicalOrderedFix() {
 
   std::uint64_t final_total = 0;
   for (std::uint64_t i = 0; i < kPool; ++i) {
-    TbbSessionMap::const_accessor acc;
-    if (sessions.find(acc, MakeSessionKey(i))) {
-      final_total += acc->second.quota_remaining;
+    TbbConnectionMap::const_accessor acc;
+    if (connections.find(acc, MakeConnectionKey(i))) {
+      final_total += acc->second.tokens_remaining;
     }
   }
   absl::PrintF(
-      "[TBB Ordered Fix]   200,000 transfers completed in %.2f ms | "
-      "Quota invariant %llu == %llu (0 deadlocks)\n",
+      "[TBB Ordered Fix]   200,000 migrations completed in %.2f ms | "
+      "Credit invariant %llu == %llu (0 deadlocks)\n",
       ms, static_cast<unsigned long long>(final_total),
       static_cast<unsigned long long>(initial_total));
   std::fflush(stdout);
@@ -216,17 +222,17 @@ void RunTbbCanonicalOrderedFix() {
 
 /**
  * @brief Demonstrates how `boost::concurrent_flat_map` prevents multi-handle
- *        deadlocks by construction: no lock handles escape `visit`, each step
- *        holds at most one group lock, and quota conservation stays exact.
+ *        deadlocks by API design: no lock handles escape `visit`, each step
+ *        holds at most one group lock, and credit conservation stays exact.
  */
-void RunBoostClosureSafeRotation() {
-  BoostSessionMap sessions(64);
+void RunBoostClosureSafeMigration() {
+  BoostConnectionMap connections(64);
   constexpr std::uint64_t kPool = 8;
   std::uint64_t initial_total = 0;
   for (std::uint64_t i = 0; i < kPool; ++i) {
-    auto s = MakeSessionValue(i);
-    s.quota_remaining = 10000;
-    sessions.emplace(MakeSessionKey(i), s);
+    auto c = MakeConnectionValue(i);
+    c.tokens_remaining = 10000;
+    connections.emplace(MakeConnectionKey(i), c);
     initial_total += 10000;
   }
 
@@ -238,26 +244,25 @@ void RunBoostClosureSafeRotation() {
   for (int t = 0; t < kThreads; ++t) {
     workers.emplace_back([&, t]() {
       for (std::size_t iter = 0; iter < kOpsPerThread; ++iter) {
-        const std::uint64_t a = MakeSessionKey((iter + t) % kPool);
-        const std::uint64_t b = MakeSessionKey((iter + t + 1) % kPool);
-        const std::uint64_t src = ((t & 1) == 0) ? a : b;
-        const std::uint64_t dst = ((t & 1) == 0) ? b : a;
-        if (src == dst) continue;
+        const std::uint64_t a = MakeConnectionKey((iter + t) % kPool);
+        const std::uint64_t b = MakeConnectionKey((iter + t + 1) % kPool);
+        const std::uint64_t old_conn = ((t & 1) == 0) ? a : b;
+        const std::uint64_t new_conn = ((t & 1) == 0) ? b : a;
+        if (old_conn == new_conn) continue;
 
-        // Step 1: Debit source inside a bounded single-group closure.
-        bool debited = false;
-        sessions.visit(src, [&](auto& kv) {
-          if (kv.second.quota_remaining > 0) {
-            --kv.second.quota_remaining;
-            debited = true;
+        bool claimed = false;
+        connections.visit(old_conn, [&](auto& kv) {
+          if (kv.second.tokens_remaining > 0) {
+            --kv.second.tokens_remaining;
+            claimed = true;
           }
         });
-        // Step 2: Credit destination (compensate source if dst was evicted).
-        if (debited) {
-          const std::size_t credited = sessions.visit(
-              dst, [](auto& kv) { ++kv.second.quota_remaining; });
-          if (credited == 0) {
-            sessions.visit(src, [](auto& kv) { ++kv.second.quota_remaining; });
+        if (claimed) {
+          const std::size_t attached = connections.visit(
+              new_conn, [](auto& kv) { ++kv.second.tokens_remaining; });
+          if (attached == 0) {
+            connections.visit(old_conn,
+                              [](auto& kv) { ++kv.second.tokens_remaining; });
           }
         }
       }
@@ -269,11 +274,11 @@ void RunBoostClosureSafeRotation() {
                         .count();
 
   std::uint64_t final_total = 0;
-  sessions.cvisit_all(
-      [&](const auto& kv) { final_total += kv.second.quota_remaining; });
+  connections.cvisit_all(
+      [&](const auto& kv) { final_total += kv.second.tokens_remaining; });
   absl::PrintF(
-      "[Boost visit Safe]  200,000 transfers completed in %.2f ms | "
-      "Quota invariant %llu == %llu (0 escaped lock handles)\n",
+      "[Boost visit Safe]  200,000 migrations completed in %.2f ms | "
+      "Credit invariant %llu == %llu (0 escaped lock handles)\n",
       ms, static_cast<unsigned long long>(final_total),
       static_cast<unsigned long long>(initial_total));
   std::fflush(stdout);
@@ -292,16 +297,14 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (mode == "boost_visit_safe") {
-    hotpath::episode19::RunBoostClosureSafeRotation();
+    hotpath::episode19::RunBoostClosureSafeMigration();
     return 0;
   }
   if (mode == "tbb_deadlock") {
     return hotpath::episode19::RunTbbTwoAccessorDeadlockDemo(timeout_ms);
   }
 
-  // Default "all": run safe fixes first, then trigger the watchdog-caught
-  // deadlock demo last!
   hotpath::episode19::RunTbbCanonicalOrderedFix();
-  hotpath::episode19::RunBoostClosureSafeRotation();
+  hotpath::episode19::RunBoostClosureSafeMigration();
   return hotpath::episode19::RunTbbTwoAccessorDeadlockDemo(timeout_ms);
 }

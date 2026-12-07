@@ -17,25 +17,29 @@
 
 /**
  * @file concurrent_maps.h
- * @brief Episode 19 ("Concurrent Hash Maps on 16 Cores") production workloads,
- *        industrial concurrent map adapters, and shared-nothing engines.
+ * @brief Episode 19 ("Concurrent Hash Maps on 16 Cores") production gateway
+ *        workloads, focused concurrent map adapters, and ownership engines.
  *
- * Models `CloudEdgeGateway` across three connected multi-core subsystems:
- *   - Story 1: Tenant Feature-Flag & Rate-Policy Directory (`95%` Read / `5%`
- *     Write, plus `20%` negative `404` misses) comparing Uniform vs. YCSB
- *     Zipfian (`s = 0.99`) vs. Viral Single-Key Surge (`25%` hot flag) across
- *     `1..16` physical Zen 4 cores, plus an append-only (`95%` Read / `5%`
- *     Insert / `0%` Erase) Metric-Tag Interning showcase for
- *     `tbb::concurrent_unordered_map`.
- *   - Story 2: Active User Session & OAuth Token Eviction Cache (`50%` Read /
- *     `25%` Insert / `25%` Erase + in-place quota updates), testing `64B`
- *     `SessionState` and `256B` `RichSessionProfile` structs on pre-aged heaps,
- *     isolated `VmRSS`, `32T` SMT oversubscription, and concurrent `1K -> 1M`
- *     growth tail latency (`p50`, `p99`, `p99.9`).
- *   - Story 3: Shared-Nothing Architectures (`RcuSnapshotDirectory` modeled on
- *     Envoy `ThreadLocal` / C++26 RCU, and `ShardPerCoreEngine` modeled on
- *     ScyllaDB/Seastar & DragonflyDB) across Key-Affine Local Routing,
- *     Cross-Core Batched SPSC Dispatch, and Adversarial Viral Hot-Key Skew.
+ * Models `CloudEdgeGateway` using strictly stateless-safe, node-local memory
+ * workflows (durable user accounts and billing live externally):
+ *   - Workflow 1 (`RoutePolicyCache`): Read-through local cache of route and
+ *     tenant policies synced from the control plane (`95%` Read / `5%` Refresh
+ *     with `20%` cache misses across Uniform & YCSB Zipfian `s = 0.99`, plus a
+ *     `99%` Read / `1%` Refresh Viral Hot-Tenant spike where `25%` of lookups
+ *     hit one popular route). Safe across pod restarts because the control
+ *     plane remains the source of truth.
+ *   - Workflow 2 (`ConnectionRateTable`): Ephemeral per-node active HTTP/2 &
+ *     QUIC stream table and local DDoS token-bucket rate limiter (`40%` Read +
+ *     `10%` in-place token decrement + `25%` new stream/IP insert + `25%`
+ *     disconnect/TTL eviction), plus unreserved `64 -> 1M` growth tail latency
+ *     and `256B` `ExtendedStreamDiagnostics` inline-vs-node memory evaluation.
+ *     Physically bound to kernel sockets and per-node burst shedding on this
+ *     host.
+ *   - Workflow 4 (`RcuSnapshotDirectory` & `ShardPerCoreConnectionEngine`):
+ *     Evaluates Envoy-style immutable RCU snapshots for infrequent
+ * control-plane publishes alongside Seastar/DragonflyDB-style core-pinned
+ * partitions for high-churn connection state (including cross-core SPSC
+ * forwarding and single-hot-key saturation).
  */
 
 #include <pthread.h>
@@ -57,7 +61,6 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,14 +71,13 @@
 #include "boost/unordered/concurrent_node_map.hpp"
 #include "folly/concurrency/ConcurrentHashMap.h"
 #include "oneapi/tbb/concurrent_hash_map.h"
-#include "oneapi/tbb/concurrent_unordered_map.h"
 
 namespace hotpath::episode19 {
 
-/** @brief Deterministic seed for Story 1 Tenant Feature-Flag dataset. */
+/** @brief Deterministic seed for read-through Route Policy Cache keys. */
 inline constexpr std::uint64_t kSeedPolicies = 0x504F4C49435919ULL;
-/** @brief Deterministic seed for Story 2 Session Eviction Cache dataset. */
-inline constexpr std::uint64_t kSeedSessions = 0x53455353494F4E19ULL;
+/** @brief Deterministic seed for per-node Connection & Rate-Limit keys. */
+inline constexpr std::uint64_t kSeedConnections = 0x434F4E4E524154ULL;
 /** @brief Deterministic seed for pre-timed heap aging fragmentation noise. */
 inline constexpr std::uint64_t kSeedHeapAging = 0x4147454448454150ULL;
 
@@ -132,230 +134,234 @@ class DeterministicRng {
 // =============================================================================
 
 /**
- * @brief Composite 16-byte key identifying a tenant and route policy group in
- *        `CloudEdgeGateway`.
+ * @brief Composite 16-byte key identifying a tenant and route ID in the local
+ *        read-through `RoutePolicyCache`.
  */
-struct TenantPolicyKey {
+struct RoutePolicyKey {
   std::uint64_t tenant_id = 0;
-  std::uint64_t route_group_id = 0;
+  std::uint64_t route_id = 0;
 
   /**
-   * @brief Compares two policy keys for exact tenant and route-group equality.
+   * @brief Compares two route policy keys for exact equality.
    * @param o Right-hand policy key.
-   * @return `true` if both `tenant_id` and `route_group_id` match.
+   * @return `true` if both `tenant_id` and `route_id` match.
    */
-  constexpr bool operator==(const TenantPolicyKey& o) const noexcept {
-    return tenant_id == o.tenant_id && route_group_id == o.route_group_id;
+  constexpr bool operator==(const RoutePolicyKey& o) const noexcept {
+    return tenant_id == o.tenant_id && route_id == o.route_id;
   }
 
   /**
-   * @brief Lexicographical ordering over `(tenant_id, route_group_id)`.
+   * @brief Lexicographical ordering over `(tenant_id, route_id)`.
    * @param o Right-hand policy key.
    * @return `true` if `*this` precedes `o`.
    */
-  constexpr bool operator<(const TenantPolicyKey& o) const noexcept {
+  constexpr bool operator<(const RoutePolicyKey& o) const noexcept {
     return (tenant_id < o.tenant_id) ||
-           (tenant_id == o.tenant_id && route_group_id < o.route_group_id);
+           (tenant_id == o.tenant_id && route_id < o.route_id);
   }
 
   /**
-   * @brief Abseil hashing hook combining `tenant_id` and `route_group_id`.
+   * @brief Abseil hashing hook combining `tenant_id` and `route_id`.
    * @tparam H Abseil hash state type.
    * @param h Incoming hash state.
-   * @param k Policy key to hash.
+   * @param k Route policy key to hash.
    * @return Updated Abseil hash state.
    */
   template <typename H>
-  friend H AbslHashValue(H h, const TenantPolicyKey& k) {
-    return H::combine(std::move(h), k.tenant_id, k.route_group_id);
+  friend H AbslHashValue(H h, const RoutePolicyKey& k) {
+    return H::combine(std::move(h), k.tenant_id, k.route_id);
   }
 };
-static_assert(sizeof(TenantPolicyKey) == 16);
-static_assert(std::is_nothrow_copy_constructible_v<TenantPolicyKey>);
+static_assert(sizeof(RoutePolicyKey) == 16);
+static_assert(std::is_nothrow_copy_constructible_v<RoutePolicyKey>);
 
 /**
- * @brief Computes a deterministic 64-bit SplitMix64 hash for `TenantPolicyKey`.
+ * @brief Computes a deterministic 64-bit SplitMix64 hash for `RoutePolicyKey`.
  * @param k Composite tenant/route key.
  * @return 64-bit mixed hash code.
  */
-inline constexpr std::size_t HashTenantPolicyKey(
-    const TenantPolicyKey& k) noexcept {
+inline constexpr std::size_t HashRoutePolicyKey(
+    const RoutePolicyKey& k) noexcept {
   const std::uint64_t h1 = SplitMix64(k.tenant_id);
-  const std::uint64_t h2 = SplitMix64(k.route_group_id ^ 0xD6E8FEB86659FD93ULL);
+  const std::uint64_t h2 = SplitMix64(k.route_id ^ 0xD6E8FEB86659FD93ULL);
   return static_cast<std::size_t>(SplitMix64(h1 ^ h2));
 }
 
 /**
- * @brief Boost `hash_value` overload for `TenantPolicyKey` (ADL lookup).
+ * @brief Boost `hash_value` overload for `RoutePolicyKey` (ADL lookup).
  * @param k Composite tenant/route key.
  * @return Mixed hash value.
  */
-inline std::size_t hash_value(const TenantPolicyKey& k) noexcept {
+inline std::size_t hash_value(const RoutePolicyKey& k) noexcept {
   std::size_t seed = 0;
   boost::hash_combine(seed, k.tenant_id);
-  boost::hash_combine(seed, k.route_group_id);
+  boost::hash_combine(seed, k.route_id);
   return seed;
 }
 
 /**
- * @brief Constructs a deterministic non-sequential `TenantPolicyKey` from a
- *        logical slot index so keys are distributed realistically across bits.
+ * @brief Constructs a deterministic non-sequential `RoutePolicyKey` from a
+ *        logical slot index.
  * @param slot Logical index in `[0, num_keys)`.
- * @return Populated `TenantPolicyKey`.
+ * @return Populated `RoutePolicyKey`.
  */
-inline constexpr TenantPolicyKey MakePolicyKey(std::uint64_t slot) noexcept {
-  return TenantPolicyKey{
+inline constexpr RoutePolicyKey MakePolicyKey(std::uint64_t slot) noexcept {
+  return RoutePolicyKey{
       .tenant_id = SplitMix64(slot ^ kSeedPolicies),
-      .route_group_id =
+      .route_id =
           (SplitMix64((slot + 1ULL) * 0x517CC1B727220A95ULL) & 0xFFFFULL),
   };
 }
 
 /**
- * @brief 64-byte cache-line-sized feature-flag and rate-limit configuration
- *        stored in `CloudEdgeGateway` (Story 1).
+ * @brief 64-byte read-through route & rate-tier configuration cached locally on
+ *        each `CloudEdgeGateway` node from the control plane.
  */
-struct FeaturePolicyValue {
-  std::uint64_t policy_version = 1;
+struct RoutePolicyValue {
+  std::uint64_t policy_revision = 1;
   std::uint32_t rate_limit_rps = 1000;
-  std::uint32_t burst_tokens = 250;
-  std::uint64_t rollout_bitmap = 0;
+  std::uint32_t burst_capacity = 250;
+  std::uint64_t feature_bitmap = 0;
   std::uint64_t circuit_breaker_flags = 0;
-  std::uint64_t updated_epoch_ns = 0;
-  std::array<char, 24> region_tag = {};
+  std::uint64_t synced_epoch_ns = 0;
+  std::array<char, 24> upstream_cluster = {};
 
   /**
    * @brief Computes deterministic digest word to prevent dead-code elimination.
    * @return 64-bit observation checksum contribution.
    */
   constexpr std::uint64_t Digest() const noexcept {
-    return policy_version ^ (static_cast<std::uint64_t>(rate_limit_rps) << 16) ^
-           (static_cast<std::uint64_t>(burst_tokens) << 32) ^ rollout_bitmap ^
-           circuit_breaker_flags ^ static_cast<std::uint8_t>(region_tag[0]);
+    return policy_revision ^
+           (static_cast<std::uint64_t>(rate_limit_rps) << 16) ^
+           (static_cast<std::uint64_t>(burst_capacity) << 32) ^ feature_bitmap ^
+           circuit_breaker_flags ^
+           static_cast<std::uint8_t>(upstream_cluster[0]);
   }
 };
-static_assert(sizeof(FeaturePolicyValue) == 64);
-static_assert(alignof(FeaturePolicyValue) <= alignof(std::max_align_t));
-static_assert(std::is_nothrow_copy_constructible_v<FeaturePolicyValue>);
-static_assert(std::is_nothrow_move_constructible_v<FeaturePolicyValue>);
+static_assert(sizeof(RoutePolicyValue) == 64);
+static_assert(alignof(RoutePolicyValue) <= alignof(std::max_align_t));
+static_assert(std::is_nothrow_copy_constructible_v<RoutePolicyValue>);
+static_assert(std::is_nothrow_move_constructible_v<RoutePolicyValue>);
 
 /**
- * @brief Constructs an initial `FeaturePolicyValue` for logical key `slot`.
+ * @brief Constructs an initial `RoutePolicyValue` for logical key `slot`.
  * @param slot Logical index.
- * @return Populated 64-byte `FeaturePolicyValue`.
+ * @return Populated 64-byte `RoutePolicyValue`.
  */
-inline FeaturePolicyValue MakePolicyValue(std::uint64_t slot) noexcept {
-  FeaturePolicyValue v{};
-  v.policy_version = 1ULL + (slot & 0xFFULL);
+inline RoutePolicyValue MakePolicyValue(std::uint64_t slot) noexcept {
+  RoutePolicyValue v{};
+  v.policy_revision = 1ULL + (slot & 0xFFULL);
   v.rate_limit_rps = static_cast<std::uint32_t>(500 + (slot % 4500));
-  v.burst_tokens = static_cast<std::uint32_t>(100 + (slot % 900));
-  v.rollout_bitmap = SplitMix64(slot ^ 0xABCDEF0123456789ULL);
+  v.burst_capacity = static_cast<std::uint32_t>(100 + (slot % 900));
+  v.feature_bitmap = SplitMix64(slot ^ 0xABCDEF0123456789ULL);
   v.circuit_breaker_flags = slot & 0x7ULL;
-  v.updated_epoch_ns = 1700000000000000000ULL + slot * 1000ULL;
-  v.region_tag[0] = static_cast<char>('A' + (slot % 26));
-  v.region_tag[1] = '-';
-  v.region_tag[2] = static_cast<char>('0' + (slot % 10));
+  v.synced_epoch_ns = 1700000000000000000ULL + slot * 1000ULL;
+  v.upstream_cluster[0] = static_cast<char>('A' + (slot % 26));
+  v.upstream_cluster[1] = '-';
+  v.upstream_cluster[2] = static_cast<char>('0' + (slot % 10));
   return v;
 }
 
 /**
- * @brief 64-byte active authenticated session & OAuth token state stored in
- *        `CloudEdgeGateway` (Story 2 & Story 3).
+ * @brief 64-byte ephemeral per-node live HTTP/2 or QUIC connection and local
+ *        token-bucket rate-limiter state tied to this gateway host.
  */
-struct SessionState {
-  std::uint64_t session_epoch = 1;
-  std::uint64_t user_id = 0;
-  std::uint64_t last_seen_ns = 0;
-  std::uint64_t quota_remaining = 10000;
-  std::uint64_t requests_served = 0;
-  std::uint32_t auth_scope_flags = 0;
-  std::uint32_t status_code = 200;
-  std::array<char, 16> device_fingerprint = {};
+struct ConnectionRateState {
+  std::uint64_t connected_epoch_ns = 1;
+  std::uint64_t client_hash = 0;
+  std::uint64_t last_packet_ns = 0;
+  std::uint64_t tokens_remaining = 10000;
+  std::uint64_t packets_forwarded = 0;
+  std::uint32_t stream_flags = 0;
+  std::uint32_t protocol_code = 200;
+  std::array<char, 16> alpn_tag = {};
 
   /**
    * @brief Computes deterministic digest word for read verification.
    * @return 64-bit checksum contribution.
    */
   constexpr std::uint64_t Digest() const noexcept {
-    return session_epoch ^ user_id ^ quota_remaining ^ (requests_served << 7) ^
-           auth_scope_flags ^ static_cast<std::uint8_t>(device_fingerprint[0]);
+    return connected_epoch_ns ^ client_hash ^ tokens_remaining ^
+           (packets_forwarded << 7) ^ stream_flags ^
+           static_cast<std::uint8_t>(alpn_tag[0]);
   }
 };
-static_assert(sizeof(SessionState) == 64);
-static_assert(alignof(SessionState) <= alignof(std::max_align_t));
-static_assert(std::is_nothrow_copy_constructible_v<SessionState>);
-static_assert(std::is_nothrow_move_constructible_v<SessionState>);
+static_assert(sizeof(ConnectionRateState) == 64);
+static_assert(alignof(ConnectionRateState) <= alignof(std::max_align_t));
+static_assert(std::is_nothrow_copy_constructible_v<ConnectionRateState>);
+static_assert(std::is_nothrow_move_constructible_v<ConnectionRateState>);
 
 /**
- * @brief 256-byte extended session profile (TLS cipher + routing metadata) to
- *        evaluate inline `boost::concurrent_flat_map` vs. node-based
- *        `boost::concurrent_node_map` and `folly::ConcurrentHashMapSIMD`.
+ * @brief 256-byte extended per-stream TLS & flow-control diagnostic record used
+ *        to evaluate inline `boost::concurrent_flat_map` vs. node-allocated
+ *        `boost::concurrent_node_map`.
  */
-struct RichSessionProfile {
-  SessionState core;
-  std::array<std::uint64_t, 24> route_telemetry = {};
+struct ExtendedStreamDiagnostics {
+  ConnectionRateState core;
+  std::array<std::uint64_t, 24> latency_buckets = {};
 
   /**
-   * @brief Computes deterministic digest across core state and route telemetry.
+   * @brief Computes deterministic digest across core state and latency buckets.
    * @return 64-bit checksum contribution.
    */
   constexpr std::uint64_t Digest() const noexcept {
-    return core.Digest() ^ route_telemetry[0] ^ route_telemetry[23];
+    return core.Digest() ^ latency_buckets[0] ^ latency_buckets[23];
   }
 };
-static_assert(sizeof(RichSessionProfile) == 256);
-static_assert(alignof(RichSessionProfile) <= alignof(std::max_align_t));
-static_assert(std::is_nothrow_copy_constructible_v<RichSessionProfile>);
-static_assert(std::is_nothrow_move_constructible_v<RichSessionProfile>);
+static_assert(sizeof(ExtendedStreamDiagnostics) == 256);
+static_assert(alignof(ExtendedStreamDiagnostics) <= alignof(std::max_align_t));
+static_assert(std::is_nothrow_copy_constructible_v<ExtendedStreamDiagnostics>);
+static_assert(std::is_nothrow_move_constructible_v<ExtendedStreamDiagnostics>);
 
 /**
- * @brief Constructs a deterministic 64-bit session token ID from logical slot.
- * @param slot Logical session index.
- * @return Non-sequential 64-bit token ID.
+ * @brief Constructs a deterministic 64-bit connection/client-bucket ID.
+ * @param slot Logical connection index.
+ * @return Non-sequential 64-bit stream or client-bucket key.
  */
-inline constexpr std::uint64_t MakeSessionKey(std::uint64_t slot) noexcept {
-  return SplitMix64(slot ^ kSeedSessions);
+inline constexpr std::uint64_t MakeConnectionKey(std::uint64_t slot) noexcept {
+  return SplitMix64(slot ^ kSeedConnections);
 }
 
 /**
- * @brief Constructs initial `SessionState` for logical session `slot`.
- * @param slot Logical session index.
- * @return Populated 64-byte `SessionState`.
+ * @brief Constructs initial `ConnectionRateState` for logical index `slot`.
+ * @param slot Logical connection index.
+ * @return Populated 64-byte `ConnectionRateState`.
  */
-inline SessionState MakeSessionValue(std::uint64_t slot) noexcept {
-  SessionState s{};
-  s.session_epoch = 1ULL + (slot & 0x3FULL);
-  s.user_id = 1000000ULL + (slot % 500000ULL);
-  s.last_seen_ns = 1700000000000000000ULL + slot * 500ULL;
-  s.quota_remaining = 5000ULL + (slot % 5000ULL);
-  s.requests_served = slot & 0x1FULL;
-  s.auth_scope_flags = static_cast<std::uint32_t>(1U + (slot & 0xFU));
-  s.status_code = 200;
-  s.device_fingerprint[0] = static_cast<char>('a' + (slot % 26));
-  return s;
+inline ConnectionRateState MakeConnectionValue(std::uint64_t slot) noexcept {
+  ConnectionRateState c{};
+  c.connected_epoch_ns = 1ULL + (slot & 0x3FULL);
+  c.client_hash = 1000000ULL + (slot % 500000ULL);
+  c.last_packet_ns = 1700000000000000000ULL + slot * 500ULL;
+  c.tokens_remaining = 5000ULL + (slot % 5000ULL);
+  c.packets_forwarded = slot & 0x1FULL;
+  c.stream_flags = static_cast<std::uint32_t>(1U + (slot & 0xFU));
+  c.protocol_code = 200;
+  c.alpn_tag[0] = static_cast<char>('a' + (slot % 26));
+  return c;
 }
 
 /**
- * @brief Constructs initial 256-byte `RichSessionProfile` for `slot`.
- * @param slot Logical session index.
- * @return Populated 256-byte `RichSessionProfile`.
+ * @brief Constructs initial 256-byte `ExtendedStreamDiagnostics` for `slot`.
+ * @param slot Logical connection index.
+ * @return Populated 256-byte `ExtendedStreamDiagnostics`.
  */
-inline RichSessionProfile MakeRichSessionValue(std::uint64_t slot) noexcept {
-  RichSessionProfile r{};
-  r.core = MakeSessionValue(slot);
-  r.route_telemetry[0] = SplitMix64(slot + 17ULL);
-  r.route_telemetry[23] = SplitMix64(slot + 99ULL);
-  return r;
+inline ExtendedStreamDiagnostics MakeExtendedDiagnosticsValue(
+    std::uint64_t slot) noexcept {
+  ExtendedStreamDiagnostics d{};
+  d.core = MakeConnectionValue(slot);
+  d.latency_buckets[0] = SplitMix64(slot + 17ULL);
+  d.latency_buckets[23] = SplitMix64(slot + 99ULL);
+  return d;
 }
 
 }  // namespace hotpath::episode19
 
 namespace std {
 template <>
-struct hash<hotpath::episode19::TenantPolicyKey> {
+struct hash<hotpath::episode19::RoutePolicyKey> {
   constexpr std::size_t operator()(
-      const hotpath::episode19::TenantPolicyKey& k) const noexcept {
-    return hotpath::episode19::HashTenantPolicyKey(k);
+      const hotpath::episode19::RoutePolicyKey& k) const noexcept {
+    return hotpath::episode19::HashRoutePolicyKey(k);
   }
 };
 }  // namespace std
@@ -363,14 +369,13 @@ struct hash<hotpath::episode19::TenantPolicyKey> {
 namespace hotpath::episode19 {
 
 /**
- * @brief Normalized SplitMix64 hasher usable across `std`, `Abseil`, `Folly`,
- *        `Boost`, and `oneTBB` to isolate synchronization & layout from hash
- *        arithmetic.
+ * @brief Normalized SplitMix64 hasher usable across `Abseil`, `Folly`, `Boost`,
+ *        and `oneTBB` to confirm hash arithmetic does not skew comparisons.
  */
 struct SplitMix64Hasher {
   /**
-   * @brief Hashes a 64-bit session token using SplitMix64.
-   * @param k 64-bit session token key.
+   * @brief Hashes a 64-bit connection ID using SplitMix64.
+   * @param k 64-bit connection/client ID.
    * @return Mixed `std::size_t` hash value.
    */
   constexpr std::size_t operator()(std::uint64_t k) const noexcept {
@@ -378,12 +383,12 @@ struct SplitMix64Hasher {
   }
 
   /**
-   * @brief Hashes a composite `TenantPolicyKey` using SplitMix64.
+   * @brief Hashes a composite `RoutePolicyKey` using SplitMix64.
    * @param k Composite tenant/route key.
    * @return Mixed `std::size_t` hash value.
    */
-  constexpr std::size_t operator()(const TenantPolicyKey& k) const noexcept {
-    return HashTenantPolicyKey(k);
+  constexpr std::size_t operator()(const RoutePolicyKey& k) const noexcept {
+    return HashRoutePolicyKey(k);
   }
 };
 
@@ -423,10 +428,6 @@ struct TbbHashCompareAdapter {
  * On AMD Ryzen 9 8945HX:
  *   - Logical CPUs `0..7` = physical Zen 4 cores on CCD 0 (`L3:0`, 32 MiB)
  *   - Logical CPUs `8..15` = physical Zen 4 cores on CCD 1 (`L3:1`, 32 MiB)
- *   - Logical CPUs `16..31` = SMT sibling threads of cores `0..15`
- *
- * Safely wraps `cpu_id` modulo the available hardware concurrency (clamped to
- * `CPU_SETSIZE`) and ignores negative values.
  *
  * @param cpu_id Non-negative logical OS CPU index.
  */
@@ -466,7 +467,8 @@ inline std::size_t ReadProcessVmRssBytes() {
 
 /**
  * @brief Fragments allocator bins during table setup and releases transient
- *        allocations strictly before benchmark timing begins.
+ *        allocations strictly before benchmark timing begins so node maps do
+ *        not benefit from unrealistic startup bump contiguity.
  */
 class HeapChurnGuard {
  public:
@@ -474,9 +476,7 @@ class HeapChurnGuard {
   HeapChurnGuard() : rng_(kSeedHeapAging) {}
 
   /**
-   * @brief Allocates mixed-size chunks interleaved with container population,
-   *        retaining ~50% until `ReleaseSetupNoise()` so node allocators cannot
-   *        carve unrealistic sequential bump runs.
+   * @brief Allocates mixed-size chunks interleaved with container population.
    * @param step Iteration counter.
    */
   void InterleaveStep(std::size_t step) {
@@ -547,8 +547,6 @@ class YcsbScrambledZipfian {
                                       std::pow(eta_ * u - eta_ + 1.0, alpha_));
       if (rank >= items_) rank = items_ - 1;
     }
-    // Scramble rank so popular keys map uniformly across hash space rather than
-    // clustering artificially at integer 0, 1, 2.
     return static_cast<std::size_t>(SplitMix64(rank ^ 0x7F4A7C159E3779B9ULL) %
                                     items_);
   }
@@ -562,11 +560,11 @@ class YcsbScrambledZipfian {
   double eta_ = 0.0;
 };
 
-/** @brief Skew regimes tested in Story 1 and Story 3. */
+/** @brief Traffic key skew regimes tested across gateway workflows. */
 enum class KeySkewMode : std::uint8_t {
   kUniform = 0,
   kZipfian099 = 1,
-  kViralSingleKey25Pct = 2,
+  kHotRoute25Pct = 2,
 };
 
 /** @brief Operation codes for pre-generated gateway benchmark traces. */
@@ -574,33 +572,33 @@ enum class TraceOpKind : std::uint8_t {
   kRead = 0,
   kUpsert = 1,
   kErase = 2,
-  kUpdateQuotaInPlace = 3,
+  kUpdateTokensInPlace = 3,
 };
 
 /**
- * @brief Single pre-generated trace operation for Story 1 (`TenantPolicyKey`).
+ * @brief Single pre-generated trace operation for `RoutePolicyCache`.
  */
 struct PolicyTraceOp {
-  TenantPolicyKey key;
+  RoutePolicyKey key;
   std::uint32_t new_rps = 0;
   TraceOpKind kind = TraceOpKind::kRead;
 };
 
 /**
- * @brief Single pre-generated trace operation for Story 2/3 (`uint64_t` token).
+ * @brief Single pre-generated trace operation for `ConnectionRateTable`.
  */
-struct SessionTraceOp {
+struct ConnectionTraceOp {
   std::uint64_t key = 0;
   std::uint64_t arg = 0;
   TraceOpKind kind = TraceOpKind::kRead;
 };
 
 /**
- * @brief Pre-generates per-thread Story 1 Feature-Flag traces (`95%` Read with
- *        `20%` negative `404` misses, `5%` Upsert) outside timed regions.
+ * @brief Pre-generates per-thread `RoutePolicyCache` traces (`95%` Read with
+ *        `20%` cache misses, `5%` control-plane refresh Upsert) outside timers.
  * @param num_threads Number of worker threads.
  * @param ops_per_thread Operations per thread.
- * @param num_keys Active policy population in map.
+ * @param num_keys Active policy population in cache.
  * @param skew Key distribution mode.
  * @param write_pct Percentage of upsert operations (`0..100`, default `5`).
  * @return Vector of `num_threads` operation vectors.
@@ -609,7 +607,7 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
     std::size_t num_threads, std::size_t ops_per_thread, std::size_t num_keys,
     KeySkewMode skew, std::uint32_t write_pct = 5) {
   YcsbScrambledZipfian zipf(num_keys, 0.99);
-  const TenantPolicyKey viral_key = MakePolicyKey(0);
+  const RoutePolicyKey hot_route_key = MakePolicyKey(0);
   std::vector<std::vector<PolicyTraceOp>> traces(num_threads);
   for (std::size_t t = 0; t < num_threads; ++t) {
     DeterministicRng rng(kSeedPolicies ^ (static_cast<std::uint64_t>(t + 1) *
@@ -620,9 +618,9 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
       const std::uint64_t roll = rng.NextU64() % 100ULL;
       const bool is_write = (roll < write_pct);
       const bool is_miss = (!is_write && ((rng.NextU64() % 100ULL) < 20ULL) &&
-                            skew != KeySkewMode::kViralSingleKey25Pct);
+                            skew != KeySkewMode::kHotRoute25Pct);
 
-      TenantPolicyKey k{};
+      RoutePolicyKey k{};
       if (is_miss) {
         const std::size_t miss_slot =
             num_keys + static_cast<std::size_t>(rng.NextU64() % num_keys);
@@ -632,10 +630,8 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
       } else if (skew == KeySkewMode::kZipfian099) {
         k = MakePolicyKey(zipf.NextIndex(rng));
       } else {
-        // Viral Single-Tenant Surge: 25% of reads hit 1 global killswitch flag,
-        // remaining 75% follow YCSB Zipfian s=0.99 across all tenants.
         if (!is_write && (rng.NextU64() % 4ULL) == 0ULL) {
-          k = viral_key;
+          k = hot_route_key;
         } else {
           k = MakePolicyKey(zipf.NextIndex(rng));
         }
@@ -651,35 +647,33 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
 }
 
 /**
- * @brief Pre-generates per-thread Story 2/3 Session Eviction Churn traces
- *        (`50%` Read, `25%` Insert/Upsert, `25%` Erase — or configurable mix)
- *        spanning `[0, key_universe)` so live occupancy stabilizes near ~50% of
- *        `key_universe` (`~1M` live sessions when `key_universe = 2M`).
+ * @brief Pre-generates per-thread `ConnectionRateTable` churn traces
+ *        (`40%` Read, `10%` in-place token decrement, `25%` new connection
+ *        insert, `25%` disconnect/TTL erase).
  * @param num_threads Number of worker threads.
  * @param ops_per_thread Operations per thread.
- * @param initial_keys Initial populated sessions (`[0, initial_keys)`).
- * @param skew Uniform vs. Zipfian vs. Viral Surge.
- * @return Vector of `num_threads` session trace vectors.
+ * @param initial_keys Initial active connections (`[0, initial_keys)`).
+ * @param skew Uniform vs. Zipfian vs. Hot-Stream skew.
+ * @return Vector of `num_threads` connection trace vectors.
  */
-inline std::vector<std::vector<SessionTraceOp>> BuildSessionChurnTraces(
+inline std::vector<std::vector<ConnectionTraceOp>> BuildConnectionChurnTraces(
     std::size_t num_threads, std::size_t ops_per_thread,
     std::size_t initial_keys, KeySkewMode skew) {
   const std::size_t universe = initial_keys * 2ULL;
   YcsbScrambledZipfian zipf(universe, 0.99);
-  const std::uint64_t viral_session = MakeSessionKey(0);
-  std::vector<std::vector<SessionTraceOp>> traces(num_threads);
+  const std::uint64_t hot_stream = MakeConnectionKey(0);
+  std::vector<std::vector<ConnectionTraceOp>> traces(num_threads);
   for (std::size_t t = 0; t < num_threads; ++t) {
-    DeterministicRng rng(kSeedSessions ^ (static_cast<std::uint64_t>(t + 1) *
-                                          0xBF58476D1CE4E5B9ULL));
+    DeterministicRng rng(kSeedConnections ^ (static_cast<std::uint64_t>(t + 1) *
+                                             0xBF58476D1CE4E5B9ULL));
     auto& vec = traces[t];
     vec.resize(ops_per_thread);
     for (std::size_t i = 0; i < ops_per_thread; ++i) {
       const std::uint64_t op_roll = rng.NextU64() % 100ULL;
       TraceOpKind kind = TraceOpKind::kRead;
       if (op_roll < 50ULL) {
-        // 40% pure read, 10% in-place session quota decrement
         kind = (op_roll < 40ULL) ? TraceOpKind::kRead
-                                 : TraceOpKind::kUpdateQuotaInPlace;
+                                 : TraceOpKind::kUpdateTokensInPlace;
       } else if (op_roll < 75ULL) {
         kind = TraceOpKind::kUpsert;
       } else {
@@ -687,17 +681,16 @@ inline std::vector<std::vector<SessionTraceOp>> BuildSessionChurnTraces(
       }
 
       std::uint64_t key = 0;
-      if (skew == KeySkewMode::kViralSingleKey25Pct &&
-          kind == TraceOpKind::kRead && (rng.NextU64() % 2ULL) == 0ULL) {
-        // Half of pure reads (~20-25% of total ops) target the viral stream key
-        key = viral_session;
+      if (skew == KeySkewMode::kHotRoute25Pct && kind == TraceOpKind::kRead &&
+          (rng.NextU64() % 2ULL) == 0ULL) {
+        key = hot_stream;
       } else if (skew == KeySkewMode::kUniform) {
-        key = MakeSessionKey(rng.NextU64() % universe);
+        key = MakeConnectionKey(rng.NextU64() % universe);
       } else {
-        key = MakeSessionKey(zipf.NextIndex(rng));
+        key = MakeConnectionKey(zipf.NextIndex(rng));
       }
 
-      vec[i] = SessionTraceOp{
+      vec[i] = ConnectionTraceOp{
           .key = key,
           .arg = static_cast<std::uint64_t>(i + 1),
           .kind = kind,
@@ -708,97 +701,13 @@ inline std::vector<std::vector<SessionTraceOp>> BuildSessionChurnTraces(
 }
 
 // =============================================================================
-// 3. Industrial Concurrent Map Adapters (Uniform Gateway Interface)
+// 3. Focused Concurrent Map Adapters (4 Core Models)
 // =============================================================================
 
 /**
- * @brief Baseline 0A: `std::unordered_map` guarded by a cache-line-isolated
- *        `std::shared_mutex`.
- * @tparam K Key type.
- * @tparam V Mapped value type.
- * @tparam Hash Hash functor type.
- */
-template <typename K, typename V, typename Hash = std::hash<K>>
-class StdUnorderedSharedMutexMap {
- public:
-  /**
-   * @brief Constructs the map and reserves `initial_capacity` buckets.
-   * @param initial_capacity Initial bucket reservation target.
-   */
-  explicit StdUnorderedSharedMutexMap(std::size_t initial_capacity = 1024) {
-    map_.reserve(initial_capacity);
-  }
-
-  /**
-   * @brief Looks up `key` under a shared lock and invokes `fn(value)` on hit.
-   * @tparam Fn Callable accepting `const V&`.
-   * @param key Key to locate.
-   * @param fn Read-only callback executed while holding the shared lock.
-   * @return `true` if `key` was present; `false` otherwise.
-   */
-  template <typename Fn>
-  bool ReadVisit(const K& key, Fn&& fn) const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
-    auto it = map_.find(key);
-    if (it == map_.end()) return false;
-    fn(it->second);
-    return true;
-  }
-
-  /**
-   * @brief Inserts or overwrites `key` with `val` under an exclusive lock.
-   * @param key Key to insert or assign.
-   * @param val Value to store.
-   */
-  void Upsert(const K& key, const V& val) {
-    std::unique_lock<std::shared_mutex> lock(mu_);
-    map_.insert_or_assign(key, val);
-  }
-
-  /**
-   * @brief Mutates an existing entry in place under an exclusive lock.
-   * @tparam MutFn Callable accepting `V&`.
-   * @param key Key to update.
-   * @param fn Mutation callback invoked on hit.
-   * @return `true` if `key` existed and was updated; `false` otherwise.
-   */
-  template <typename MutFn>
-  bool UpdateInPlace(const K& key, MutFn&& fn) {
-    std::unique_lock<std::shared_mutex> lock(mu_);
-    auto it = map_.find(key);
-    if (it == map_.end()) return false;
-    fn(it->second);
-    return true;
-  }
-
-  /**
-   * @brief Removes `key` from the map under an exclusive lock.
-   * @param key Key to erase.
-   * @return `true` if an entry was removed; `false` otherwise.
-   */
-  bool Erase(const K& key) {
-    std::unique_lock<std::shared_mutex> lock(mu_);
-    return map_.erase(key) > 0;
-  }
-
-  /**
-   * @brief Returns the current entry count under a shared lock.
-   * @return Number of stored entries.
-   */
-  std::size_t ApproxSize() const {
-    std::shared_lock<std::shared_mutex> lock(mu_);
-    return map_.size();
-  }
-
- private:
-  alignas(128) mutable std::shared_mutex mu_;
-  std::unordered_map<K, V, Hash> map_;
-};
-
-/**
- * @brief Baseline 0B: `absl::flat_hash_map` guarded by a single
- *        `std::shared_mutex` or `std::mutex` (separates Ep 16 memory layout
- *        from Ep 10 lock RFOs).
+ * @brief Model 1A: `absl::flat_hash_map` guarded by a single
+ * `std::shared_mutex` or `std::mutex` — the direct starting point when sharing
+ * a single-threaded flat map across worker threads.
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam UseSharedMutex Selects `std::shared_mutex` when `true`, else
@@ -917,18 +826,18 @@ class LockedAbslFlatMap {
 };
 
 /**
- * @brief Design 1: Cache-line-isolated (`128B`) Sharded `absl::flat_hash_map`
- *        (`NumShards = 64` or `256` matching Folly's `ShardBits = 8`).
+ * @brief Model 1B: Cache-line-isolated (`128B`) Sharded `absl::flat_hash_map`
+ *        (`NumShards = 256` matching Meta Folly's segment count).
  *
- * Uses an independent SplitMix64 shard-routing mix so shard bits are completely
- * decorrelated from Abseil's internal `H1`/`H2` hash bits.
+ * Uses an independent SplitMix64 shard-routing mix so shard selection bits do
+ * not correlate with Abseil's internal slot probe bits.
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam NumShards Power-of-two number of independent shards.
  * @tparam UseSharedMutex Selects `std::shared_mutex` per shard when `true`.
  * @tparam Hash Hash functor type.
  */
-template <typename K, typename V, std::size_t NumShards = 64,
+template <typename K, typename V, std::size_t NumShards = 256,
           bool UseSharedMutex = false, typename Hash = absl::Hash<K>>
 class ShardedAbslFlatMap {
   static_assert((NumShards & (NumShards - 1)) == 0,
@@ -937,7 +846,7 @@ class ShardedAbslFlatMap {
  public:
   /**
    * @brief Constructs all `NumShards` shards and divides `initial_capacity`
-   *        evenly across them.
+   *        across them.
    * @param initial_capacity Total target entry reservation across all shards.
    */
   explicit ShardedAbslFlatMap(std::size_t initial_capacity = 1024) {
@@ -1031,8 +940,7 @@ class ShardedAbslFlatMap {
   }
 
   /**
-   * @brief Sums per-shard sizes sequentially (approximate under concurrent
-   *        writers).
+   * @brief Sums per-shard sizes sequentially.
    * @return Approximate total entry count across all shards.
    */
   std::size_t ApproxSize() const {
@@ -1068,9 +976,9 @@ class ShardedAbslFlatMap {
 };
 
 /**
- * @brief Design 2A: Intel `oneTBB` `tbb::concurrent_hash_map` using per-bucket
- *        and per-node `spin_rw_mutex` RAII `const_accessor` / `accessor`
- *        guards.
+ * @brief Model 2A (Handle-Locked Node Map): Intel `oneTBB`
+ *        `tbb::concurrent_hash_map` using per-bucket and per-node
+ *        `spin_rw_mutex` RAII `const_accessor` / `accessor` lock guards.
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam Hash Hash functor type adapted via `TbbHashCompareAdapter`.
@@ -1144,76 +1052,15 @@ class TbbConcurrentHashMapAdapter {
    */
   std::size_t ApproxSize() const { return map_.size(); }
 
-  /**
-   * @brief Exposes the underlying `oneapi::tbb::concurrent_hash_map` instance.
-   * @return Reference to the raw `oneTBB` container.
-   */
-  MapType& Raw() noexcept { return map_; }
-
  private:
   MapType map_;
 };
 
 /**
- * @brief Design 2B: Intel `oneTBB` `tbb::concurrent_unordered_map` (Shalev &
- *        Shavit 2006 split-ordered list: lock-free `find` and `insert`, NO
- *        concurrent-safe `erase` — evaluated strictly on append-mostly symbol /
- *        tag interning).
- * @tparam K Key type.
- * @tparam V Mapped value type.
- * @tparam Hash Hash functor type.
- */
-template <typename K, typename V, typename Hash = std::hash<K>>
-class TbbConcurrentUnorderedMapAdapter {
- public:
-  using MapType = oneapi::tbb::concurrent_unordered_map<K, V, Hash>;
-
-  /**
-   * @brief Constructs the split-ordered map with `initial_capacity` buckets.
-   * @param initial_capacity Initial bucket count hint.
-   */
-  explicit TbbConcurrentUnorderedMapAdapter(std::size_t initial_capacity = 1024)
-      : map_(initial_capacity) {}
-
-  /**
-   * @brief Performs a lock-free `find` and invokes `fn(value)` on hit.
-   * @tparam Fn Callable accepting `const V&`.
-   * @param key Key to locate.
-   * @param fn Read-only callback invoked on hit.
-   * @return `true` if found; `false` otherwise.
-   */
-  template <typename Fn>
-  bool ReadVisit(const K& key, Fn&& fn) const {
-    auto it = map_.find(key);
-    if (it == map_.end()) return false;
-    fn(it->second);
-    return true;
-  }
-
-  /**
-   * @brief Inserts `(key, val)` lock-free if `key` is not already present.
-   * @param key Key to insert.
-   * @param val Value to emplace on insertion.
-   * @return `true` if a new entry was inserted; `false` if already present.
-   */
-  bool InsertIfAbsent(const K& key, const V& val) {
-    return map_.emplace(key, val).second;
-  }
-
-  /**
-   * @brief Returns the current entry count.
-   * @return Number of stored entries.
-   */
-  std::size_t ApproxSize() const { return map_.size(); }
-
- private:
-  MapType map_;
-};
-
-/**
- * @brief Design 3A: Boost.Unordered `boost::concurrent_flat_map` (Boost 1.83+ /
- *        1.90: open-addressed 15-slot SIMD groups + per-group `rw_spinlock` +
- *        iterator-free closure visitation).
+ * @brief Model 2B (Closure-Visited Flat SIMD Map): Boost.Unordered
+ *        `boost::concurrent_flat_map` (open-addressed 15-slot SIMD groups +
+ *        lock-free metadata probe + short `visit`/`cvisit` closures where lock
+ *        handles never escape to caller scope).
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam Hash Hash functor type.
@@ -1224,12 +1071,17 @@ class BoostConcurrentFlatMapAdapter {
   using MapType = boost::concurrent_flat_map<K, V, Hash>;
 
   /**
-   * @brief Constructs and reserves `initial_capacity` inline slots.
+   * @brief Constructs and optionally reserves `initial_capacity` inline slots.
    * @param initial_capacity Initial entry capacity to reserve.
+   * @param pre_reserve When `true` (default), calls `reserve(initial_capacity)`
+   *        upfront; pass `false` when measuring unreserved growth latency.
    */
-  explicit BoostConcurrentFlatMapAdapter(std::size_t initial_capacity = 1024)
-      : map_(initial_capacity) {
-    map_.reserve(initial_capacity);
+  explicit BoostConcurrentFlatMapAdapter(std::size_t initial_capacity = 1024,
+                                         bool pre_reserve = true)
+      : map_(pre_reserve ? initial_capacity : 0) {
+    if (pre_reserve) {
+      map_.reserve(initial_capacity);
+    }
   }
 
   /**
@@ -1264,7 +1116,7 @@ class BoostConcurrentFlatMapAdapter {
   }
 
   /**
-   * @brief Erases `key` from the table.
+   * @brief Erases `key` inline without freeing heap nodes.
    * @param key Key to erase.
    * @return `true` if an entry was removed; `false` otherwise.
    */
@@ -1276,20 +1128,14 @@ class BoostConcurrentFlatMapAdapter {
    */
   std::size_t ApproxSize() const { return map_.size(); }
 
-  /**
-   * @brief Exposes the underlying `boost::concurrent_flat_map` instance.
-   * @return Reference to the raw Boost container.
-   */
-  MapType& Raw() noexcept { return map_; }
-
  private:
   MapType map_;
 };
 
 /**
- * @brief Design 3B: Boost.Unordered `boost::concurrent_node_map`
- *        (node-allocated open-addressed SIMD groups preserving address
- *        stability & compact slot pointers for larger 256B+ values).
+ * @brief Model 2C: Boost.Unordered `boost::concurrent_node_map` (same
+ *        visitation API over node pointers for large `256B+` values or stable
+ *        element addresses).
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam Hash Hash functor type.
@@ -1357,23 +1203,18 @@ class BoostConcurrentNodeMapAdapter {
 };
 
 /**
- * @brief Design 4A/4B: Meta Folly `folly::ConcurrentHashMap` (`BucketTable`)
- *        and `folly::ConcurrentHashMapSIMD` (`SIMDTable` F14 14-slot chunks),
- *        featuring 256 writer segments + Seqlock table headers + wait-free
- *        Hazard Pointer readers (`folly/synchronization/Hazptr.h`).
+ * @brief Model 3 (Wait-Free Readers via Hazard Pointers): Meta Folly
+ *        `folly::ConcurrentHashMapSIMD` (256 writer segments + F14 14-slot SIMD
+ *        chunks + thread-local Hazard Pointer protection so readers take zero
+ *        shared locks).
  * @tparam K Key type.
  * @tparam V Mapped value type.
- * @tparam UseSimdTable Selects `ConcurrentHashMapSIMD` when `true`, else
- *         classic `ConcurrentHashMap`.
  * @tparam Hash Hash functor type.
  */
-template <typename K, typename V, bool UseSimdTable = true,
-          typename Hash = std::hash<K>>
+template <typename K, typename V, typename Hash = std::hash<K>>
 class FollyConcurrentHashMapAdapter {
  public:
-  using MapType =
-      std::conditional_t<UseSimdTable, folly::ConcurrentHashMapSIMD<K, V, Hash>,
-                         folly::ConcurrentHashMap<K, V, Hash>>;
+  using MapType = folly::ConcurrentHashMapSIMD<K, V, Hash>;
 
   /**
    * @brief Constructs the Folly concurrent map with `initial_capacity` hint.
@@ -1399,14 +1240,15 @@ class FollyConcurrentHashMapAdapter {
   }
 
   /**
-   * @brief Inserts or publishes a replacement node for `key`.
+   * @brief Inserts or publishes a replacement immutable node for `key`.
    * @param key Key to insert or assign.
    * @param val Value to publish.
    */
   void Upsert(const K& key, const V& val) { map_.insert_or_assign(key, val); }
 
   /**
-   * @brief Performs a read-copy-replace update of `key` via `insert_or_assign`.
+   * @brief Performs a read-copy-replace update of `key` via `insert_or_assign`
+   *        because published nodes must stay immutable under wait-free readers.
    * @tparam MutFn Callable accepting `V&`.
    * @param key Key to update.
    * @param fn Callback mutating a local copy before publishing.
@@ -1414,9 +1256,6 @@ class FollyConcurrentHashMapAdapter {
    */
   template <typename MutFn>
   bool UpdateInPlace(const K& key, MutFn&& fn) {
-    // Folly nodes are immutable once published for wait-free Hazard Pointer
-    // readers; atomic updates read-copy-replace via assign_if_equal or
-    // insert_or_assign.
     auto it = map_.find(key);
     if (it == map_.cend()) return false;
     V updated = it->second;
@@ -1444,18 +1283,17 @@ class FollyConcurrentHashMapAdapter {
 };
 
 // =============================================================================
-// 4. Shared-Nothing Architectures (Envoy RCU Snapshot & Scylla/Dragonfly
-// Shards)
+// 4. Ownership Alternatives (Envoy RCU Snapshot & Thread-Per-Core Partitions)
 // =============================================================================
 
 /**
- * @brief Design 5A: Read-Local RCU / Thread-Local Snapshot Directory (modeled
- *        on Envoy Proxy `ThreadLocal::Slot` & C++26 `<rcu>` `P2545R4`).
+ * @brief Model 4A: Read-Copy-Update Snapshot Directory (modeled on Envoy Proxy
+ *        `ThreadLocal::Slot` & C++26 `<rcu>` `P2545R4`).
  *
- * Readers check a single `memory_order_acquire` version integer and cache a
- * thread-local `std::shared_ptr<const FlatMap>` snapshot — performing zero
- * locks and zero atomic RMWs per lookup even on 100% single-key skew.
- * Control-plane writers clone and swap the immutable map under `writer_mu_`.
+ * Readers check a single `memory_order_acquire` version integer and query a
+ * thread-local `std::shared_ptr<const FlatMap>` snapshot with zero locks and
+ * zero Hazard Pointer writes. Control-plane writers clone and swap the
+ * snapshot.
  * @tparam K Key type.
  * @tparam V Mapped value type.
  * @tparam Hash Hash functor type.
@@ -1477,21 +1315,19 @@ class RcuSnapshotDirectory {
   }
 
   /**
-   * @brief Bulk-loads initial dataset prior to multi-threaded reads without
-   *        copying `N` times.
+   * @brief Bulk-loads initial dataset prior to multi-threaded reads.
    * @param key Key to insert during single-threaded setup.
    * @param val Value to store during setup.
    */
   void BulkInsertInitial(const K& key, const V& val) {
     std::lock_guard<std::mutex> lock(writer_mu_);
-    // Safe during single-threaded setup when unique.
     auto mutable_copy = std::const_pointer_cast<FlatMap>(published_);
     mutable_copy->insert_or_assign(key, val);
   }
 
   /**
-   * @brief Reads `key` from the caller's cached thread-local immutable snapshot
-   *        with zero locks and zero atomic RMWs.
+   * @brief Reads `key` from the caller's cached immutable snapshot with zero
+   *        locks and zero atomic RMWs.
    * @tparam Fn Callable accepting `const V&`.
    * @param key Key to locate.
    * @param fn Read-only callback invoked on hit.
@@ -1507,8 +1343,7 @@ class RcuSnapshotDirectory {
   }
 
   /**
-   * @brief Performs a serialized Copy-on-Write clone, updates `key`, and
-   *        publishes a new immutable snapshot version.
+   * @brief Clones the table, applies `(key, val)`, and publishes a new version.
    * @param key Key to insert or assign.
    * @param val Value to store in the new snapshot.
    */
@@ -1556,7 +1391,7 @@ class RcuSnapshotDirectory {
 
 /**
  * @brief Bounded single-producer single-consumer (SPSC) ring channel used for
- *        cross-core request dispatch in `ShardPerCoreEngine` (Episode 18 link).
+ *        cross-core request forwarding in `ShardPerCoreConnectionEngine`.
  * @tparam Msg Trivially copyable message payload type.
  * @tparam Capacity Power-of-two ring slot capacity.
  */
@@ -1567,10 +1402,9 @@ class alignas(128) SpscCoreChannel {
 
  public:
   /**
-   * @brief Attempts to enqueue `m` without blocking using cached consumer
-   *        progress to avoid cross-core cache misses on the fast path.
+   * @brief Attempts to enqueue `m` without blocking.
    * @param m Message to copy into the ring slot.
-   * @return `true` if enqueued; `false` if the channel is full.
+   * @return `true` if enqueued; `false` if full.
    */
   bool TryPush(const Msg& m) noexcept {
     const std::uint64_t w = write_pos_.load(std::memory_order_relaxed);
@@ -1608,28 +1442,24 @@ class alignas(128) SpscCoreChannel {
 };
 
 /**
- * @brief Design 5B: Partitioned Shard-Per-Core Engine (modeled on ScyllaDB /
- *        Seastar & DragonflyDB `DashTable`).
+ * @brief Model 4B: Partitioned Shard-Per-Core Connection Engine (modeled on
+ *        Seastar, Envoy worker connection pools, and DragonflyDB `DashTable`).
  *
  * Core `c` exclusively owns `partitions_[c]` (a plain single-threaded
- * `absl::flat_hash_map`, zero locks, zero atomics, `1x` total RAM).
- * Supports both:
- *   1. Key-Affine Ingress Routing (`OwnerCore(key) == core_id` -> 100% local),
- *   2. Unrouted Cross-Core SPSC Dispatch (any worker thread forwards remote
- *      operations over `SpscCoreChannel` to the owner core).
+ * `absl::flat_hash_map` with zero locks and zero atomics). Supports both
+ * NIC/RSS key-affine local execution and cross-core SPSC forwarding.
  */
-class ShardPerCoreSessionEngine {
+class ShardPerCoreConnectionEngine {
  public:
   static constexpr std::size_t kMaxCores = 16;
 
   /**
-   * @brief Constructs `num_cores` isolated partitions (clamped to
-   *        `[1, kMaxCores]`) and allocates the all-to-all SPSC dispatch mesh.
-   * @param num_cores Active core partition count.
+   * @brief Constructs `num_cores` isolated core partitions and the SPSC mesh.
+   * @param num_cores Active core partition count (`[1, kMaxCores]`).
    * @param total_initial_capacity Total initial entry capacity across cores.
    */
-  explicit ShardPerCoreSessionEngine(std::size_t num_cores,
-                                     std::size_t total_initial_capacity)
+  explicit ShardPerCoreConnectionEngine(std::size_t num_cores,
+                                        std::size_t total_initial_capacity)
       : num_cores_(std::clamp<std::size_t>(num_cores, 1, kMaxCores)),
         channels_(kMaxCores * kMaxCores) {
     const std::size_t per_core =
@@ -1641,8 +1471,8 @@ class ShardPerCoreSessionEngine {
 
   /**
    * @brief Computes deterministic owner core in `[0, num_cores_)` for `key`.
-   * @param key 64-bit session key.
-   * @return Owning partition core index in `[0, num_cores_)`.
+   * @param key 64-bit connection or client-bucket key.
+   * @return Owning partition core index.
    */
   std::size_t OwnerCore(std::uint64_t key) const noexcept {
     return static_cast<std::size_t>(SplitMix64(key ^ 0xA5A5A5A55A5A5A5AULL) %
@@ -1650,38 +1480,37 @@ class ShardPerCoreSessionEngine {
   }
 
   /**
-   * @brief Populates initial session directly into its owner partition prior to
-   *        starting worker threads.
-   * @param key Session token key.
-   * @param s Initial session state value.
+   * @brief Populates initial connection state into its owner core partition.
+   * @param key Connection/client key.
+   * @param state Initial connection rate-limit state.
    */
-  void SeedInitial(std::uint64_t key, const SessionState& s) {
-    partitions_[OwnerCore(key)].map.insert_or_assign(key, s);
+  void SeedInitial(std::uint64_t key, const ConnectionRateState& state) {
+    partitions_[OwnerCore(key)].map.insert_or_assign(key, state);
   }
 
   /**
-   * @brief Executes a single operation directly on `core_id`'s private map
-   *        (zero locks, zero atomics).
+   * @brief Executes a single operation directly on `core_id`'s private map.
    * @param core_id Owning partition index in `[0, num_cores_)`.
-   * @param op Session trace operation to apply.
+   * @param op Connection trace operation to apply.
    * @return Deterministic 64-bit checksum contribution for `op`.
    */
-  std::uint64_t ExecuteLocalOp(std::size_t core_id, const SessionTraceOp& op) {
+  std::uint64_t ExecuteLocalOp(std::size_t core_id,
+                               const ConnectionTraceOp& op) {
     auto& map = partitions_[core_id].map;
     switch (op.kind) {
       case TraceOpKind::kRead: {
         auto it = map.find(op.key);
         return (it != map.end()) ? it->second.Digest() : 0ULL;
       }
-      case TraceOpKind::kUpdateQuotaInPlace: {
+      case TraceOpKind::kUpdateTokensInPlace: {
         auto it = map.find(op.key);
         if (it == map.end()) return 0ULL;
-        if (it->second.quota_remaining > 0) --it->second.quota_remaining;
-        ++it->second.requests_served;
-        return it->second.quota_remaining;
+        if (it->second.tokens_remaining > 0) --it->second.tokens_remaining;
+        ++it->second.packets_forwarded;
+        return it->second.tokens_remaining;
       }
       case TraceOpKind::kUpsert: {
-        map.insert_or_assign(op.key, MakeSessionValue(op.arg));
+        map.insert_or_assign(op.key, MakeConnectionValue(op.arg));
         return 1ULL;
       }
       case TraceOpKind::kErase: {
@@ -1699,7 +1528,8 @@ class ShardPerCoreSessionEngine {
    * @return Combined XOR verification checksum across all cores.
    */
   std::uint64_t RunUnroutedMesh(
-      const std::vector<std::vector<SessionTraceOp>>& traces, bool pin_cores) {
+      const std::vector<std::vector<ConnectionTraceOp>>& traces,
+      bool pin_cores) {
     if (traces.size() < num_cores_) return 0ULL;
     std::atomic<std::size_t> finished_producers{0};
     std::vector<std::uint64_t> core_checksums(num_cores_, 0ULL);
@@ -1707,7 +1537,7 @@ class ShardPerCoreSessionEngine {
 
     auto drain_inbox = [&](std::size_t me) -> std::uint64_t {
       std::uint64_t acc = 0;
-      SessionTraceOp incoming{};
+      ConnectionTraceOp incoming{};
       for (std::size_t src = 0; src < num_cores_; ++src) {
         if (src == me) continue;
         std::size_t drained = 0;
@@ -1747,11 +1577,10 @@ class ShardPerCoreSessionEngine {
                num_cores_) {
           local_sum ^= drain_inbox(c);
         }
-        // Final drain pass after all producers finish
         for (int pass = 0; pass < 4; ++pass) {
           for (std::size_t src = 0; src < num_cores_; ++src) {
             if (src == c) continue;
-            SessionTraceOp incoming{};
+            ConnectionTraceOp incoming{};
             while (Channel(src, c).TryPop(incoming)) {
               local_sum ^= ExecuteLocalOp(c, incoming);
             }
@@ -1768,9 +1597,8 @@ class ShardPerCoreSessionEngine {
   }
 
   /**
-   * @brief Sums entry counts across all core-local partitions (call when
-   *        quiescent).
-   * @return Total number of sessions stored across all cores.
+   * @brief Sums entry counts across all core-local partitions when quiescent.
+   * @return Total number of connection records stored across all cores.
    */
   std::size_t ApproxSize() const {
     std::size_t sum = 0;
@@ -1782,17 +1610,18 @@ class ShardPerCoreSessionEngine {
 
  private:
   struct alignas(128) CorePartition {
-    absl::flat_hash_map<std::uint64_t, SessionState, SplitMix64Hasher> map;
+    absl::flat_hash_map<std::uint64_t, ConnectionRateState, SplitMix64Hasher>
+        map;
   };
 
-  SpscCoreChannel<SessionTraceOp, 1024>& Channel(std::size_t src,
-                                                 std::size_t dst) noexcept {
+  SpscCoreChannel<ConnectionTraceOp, 1024>& Channel(std::size_t src,
+                                                    std::size_t dst) noexcept {
     return channels_[src * kMaxCores + dst];
   }
 
   std::size_t num_cores_;
   std::array<CorePartition, kMaxCores> partitions_;
-  std::vector<SpscCoreChannel<SessionTraceOp, 1024>> channels_;
+  std::vector<SpscCoreChannel<ConnectionTraceOp, 1024>> channels_;
 };
 
 // =============================================================================
@@ -1808,7 +1637,7 @@ struct WorkloadRunMetrics {
 };
 
 /**
- * @brief Populates `num_keys` initial `FeaturePolicyValue` entries into `map`
+ * @brief Populates `num_keys` initial `RoutePolicyValue` entries into `map`
  *        with pre-timed `HeapChurnGuard` aging.
  * @tparam MapT Concurrent policy map adapter type.
  * @param map Target map instance to populate.
@@ -1827,27 +1656,27 @@ void PopulateAgedPolicyMap(MapT& map, std::size_t num_keys, bool age_heap) {
 }
 
 /**
- * @brief Populates `num_keys` initial `SessionState` entries into `map` with
- *        pre-timed `HeapChurnGuard` aging.
- * @tparam MapT Concurrent session map adapter type.
+ * @brief Populates `num_keys` initial `ConnectionRateState` entries into `map`
+ *        with pre-timed `HeapChurnGuard` aging.
+ * @tparam MapT Concurrent connection map adapter type.
  * @param map Target map instance to populate.
- * @param num_keys Number of initial session entries to insert.
+ * @param num_keys Number of initial connection entries to insert.
  * @param age_heap When `true`, interleaves mixed-size allocator churn before
  *        releasing setup buffers.
  */
 template <typename MapT>
-void PopulateAgedSessionMap(MapT& map, std::size_t num_keys, bool age_heap) {
+void PopulateAgedConnectionMap(MapT& map, std::size_t num_keys, bool age_heap) {
   HeapChurnGuard churn;
   for (std::size_t i = 0; i < num_keys; ++i) {
-    map.Upsert(MakeSessionKey(i), MakeSessionValue(i));
+    map.Upsert(MakeConnectionKey(i), MakeConnectionValue(i));
     if (age_heap) churn.InterleaveStep(i);
   }
   churn.ReleaseSetupNoise();
 }
 
 /**
- * @brief Executes Story 1 Policy traces across `traces.size()` synchronized,
- *        optionally core-pinned worker threads.
+ * @brief Executes `RoutePolicyCache` traces across `traces.size()`
+ *        synchronized, optionally core-pinned worker threads.
  * @tparam MapT Concurrent policy map adapter type.
  * @param map Target policy map under test.
  * @param traces Per-thread pre-generated policy operation traces.
@@ -1873,13 +1702,12 @@ WorkloadRunMetrics ExecutePolicyWorkload(
       for (const auto& op : traces[t]) {
         if (op.kind == TraceOpKind::kRead) {
           std::uint64_t d = 0;
-          if (map.ReadVisit(op.key, [&](const FeaturePolicyValue& v) {
-                d = v.Digest();
-              })) {
+          if (map.ReadVisit(
+                  op.key, [&](const RoutePolicyValue& v) { d = v.Digest(); })) {
             acc ^= d;
           }
         } else {
-          FeaturePolicyValue v = MakePolicyValue(op.new_rps);
+          RoutePolicyValue v = MakePolicyValue(op.new_rps);
           v.rate_limit_rps = op.new_rps;
           map.Upsert(op.key, v);
           acc ^= static_cast<std::uint64_t>(op.new_rps);
@@ -1909,17 +1737,17 @@ WorkloadRunMetrics ExecutePolicyWorkload(
 }
 
 /**
- * @brief Executes Story 2 Session Eviction Churn traces across `traces.size()`
+ * @brief Executes `ConnectionRateTable` churn traces across `traces.size()`
  *        synchronized, optionally core-pinned worker threads.
- * @tparam MapT Concurrent session map adapter type.
- * @param map Target session map under test.
- * @param traces Per-thread pre-generated session churn traces.
+ * @tparam MapT Concurrent connection map adapter type.
+ * @param map Target connection map under test.
+ * @param traces Per-thread pre-generated connection churn traces.
  * @param pin_cores If `true`, pins thread `t` to logical CPU `t`.
  * @return Aggregated timing, throughput, checksum, and final size metrics.
  */
 template <typename MapT>
-WorkloadRunMetrics ExecuteSessionChurnWorkload(
-    MapT& map, const std::vector<std::vector<SessionTraceOp>>& traces,
+WorkloadRunMetrics ExecuteConnectionChurnWorkload(
+    MapT& map, const std::vector<std::vector<ConnectionTraceOp>>& traces,
     bool pin_cores = true) {
   if (traces.empty()) return {};
   const std::size_t num_threads = traces.size();
@@ -1937,25 +1765,26 @@ WorkloadRunMetrics ExecuteSessionChurnWorkload(
         switch (op.kind) {
           case TraceOpKind::kRead: {
             std::uint64_t d = 0;
-            if (map.ReadVisit(op.key,
-                              [&](const SessionState& s) { d = s.Digest(); })) {
+            if (map.ReadVisit(op.key, [&](const ConnectionRateState& c) {
+                  d = c.Digest();
+                })) {
               acc ^= d;
             }
             break;
           }
-          case TraceOpKind::kUpdateQuotaInPlace: {
-            std::uint64_t q = 0;
-            if (map.UpdateInPlace(op.key, [&](SessionState& s) {
-                  if (s.quota_remaining > 0) --s.quota_remaining;
-                  ++s.requests_served;
-                  q = s.quota_remaining;
+          case TraceOpKind::kUpdateTokensInPlace: {
+            std::uint64_t rem = 0;
+            if (map.UpdateInPlace(op.key, [&](ConnectionRateState& c) {
+                  if (c.tokens_remaining > 0) --c.tokens_remaining;
+                  ++c.packets_forwarded;
+                  rem = c.tokens_remaining;
                 })) {
-              acc ^= q;
+              acc ^= rem;
             }
             break;
           }
           case TraceOpKind::kUpsert: {
-            map.Upsert(op.key, MakeSessionValue(op.arg));
+            map.Upsert(op.key, MakeConnectionValue(op.arg));
             acc ^= 1ULL;
             break;
           }

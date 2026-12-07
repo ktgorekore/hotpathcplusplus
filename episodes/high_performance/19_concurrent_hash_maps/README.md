@@ -20,19 +20,16 @@
 > **Live Compiler Explorer (Godbolt):** [`https://godbolt.org/z/48Yq3h8vM`](https://godbolt.org/z/48Yq3h8vM) ([`assembly/godbolt_comparison.s`](./assembly/godbolt_comparison.s))  
 > **Full Bare-Metal Telemetry Report:** [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md)
 
-ISO C++ ships zero concurrent hash maps in `std`. Anchored inside **`CloudEdgeGateway`**—a multi-core API policy and session edge service—this benchmark suite evaluates **five concurrent map architectures** across `1` to `16` pinned physical AMD Ryzen 9 8945HX (`Zen 4`, `CCD 0` `CPUs 0–7` & `CCD 0+1` `CPUs 0–15`) cores across **C++20 (`Abseil`, `Intel oneTBB`, `Boost.Unordered`, `Meta Folly`, RCU & Shard-Per-Core)** and **OpenJDK 25 LTS (`ConcurrentHashMap`, `JEP 519` Compact Object Headers)**:
+ISO C++ ships zero concurrent hash maps in `std`. Anchored inside **`CloudEdgeGateway`**—where durable user sessions and billing quotas live externally, and process RAM holds strictly a **read-through `RoutePolicyCache`** and an **ephemeral per-node `ConnectionRateTable`**—Episode 19 evaluates four concurrent map designs across `1` to `16` pinned physical AMD Ryzen 9 8945HX (`Zen 4`, `CCD 0` `CPUs 0–7` & `CCD 0+1` `CPUs 0–15`) cores across **C++20 (`Abseil`, `Intel oneTBB`, `Boost.Unordered`, `Meta Folly`, RCU & Shard-Per-Core)** and **OpenJDK 25 LTS (`ConcurrentHashMap`, `JEP 519` Compact Object Headers)**:
 
-1. **Story 1 — Read-Heavy Tenant Feature Flags & Rate Policies (`95R/5W` & `99R/1W`, `524,288` Aged `64B` Entries):**
-   - **Uniform Keys:** Open-addressed inline **`boost::concurrent_flat_map`** leads at **`226.19 M/s`** (`16T`), outpacing `folly::ConcurrentHashMapSIMD` (`137.93 M/s`), `256-Shard absl::flat_hash_map` (`116.56–137.77 M/s`), `tbb::concurrent_hash_map` (`128.48 M/s`), and Java 25 `ConcurrentHashMap` (`111.28 M/s`).
-   - **YCSB Zipfian (`s = 0.99`) & Viral `25%` Single-Key Surge:** Reader-writer spinlocks (`tbb::const_accessor`, `boost::detail::foa::rw_spinlock`) emit `lock cmpxchg` / `lock dec` writes onto shared bucket cache lines, stalling cross-CCD scaling at **`0.10–0.18 IPC`** (`35.06–64.57 M/s`). Wait-free Hazard Pointers in **`folly::ConcurrentHashMapSIMD` (`363.74 M/s`, `1.23 IPC`)** and lock-free `tabAt` reads in **Java 25 `ConcurrentHashMap` (`358.43 M/s`)** keep hot nodes in MESI `Shared (S)` state.
-   - **Append-Only Metric-Tag Interning (`95R/5I/0E`):** **`tbb::concurrent_unordered_map`** (Shalev-Shavit split-ordered list) leads at **`202.04 M/s`**, whereas calling `unsafe_erase` concurrently triggers an immediate `ThreadSanitizer` data race / use-after-free (`live_unsafe_erase_tsan_repro`).
-2. **Story 2 — Active Session Eviction Cache (`50R/25I/25E`), Memory, Resize Tail & API Traps:**
-   - Under heavy insert/erase churn (`524,288` `64B` sessions), inline **`boost::concurrent_flat_map` (`151.44 M/s` `8T` / `98.62 M/s` `16T`)**, **`256-Shard absl::flat_hash_map` (`107.73 M/s`, `577.38 µs` max resize)**, and **Java 25 `ConcurrentHashMap` (`123.06 M/s`, `8.67 µs` `p99.9` cooperative `helpTransfer`, `-12.3%` heap via `-XX:+UseCompactObjectHeaders`)** decisively beat Hazard-Pointer node retirement (`folly_chm_simd` `19.17 M/s`).
-   - For `256B` `RichSessionProfile` payloads, **`boost::concurrent_node_map`** saves **`-70%` RAM** (`76.2 MiB` vs. `251.3 MiB`) at `86.17 M/s` (`94.51 MiB` isolated `VmRSS` on `1M × 64B`).
-   - Live reproducers demonstrate `tbb::concurrent_hash_map::accessor` two-key circular deadlocks vs. `std::minmax` canonical ordering vs. `boost::concurrent_flat_map::visit` iterator-free closures (`live_concurrency_traps`), plus Java 25 `computeIfAbsent` recursive-update `IllegalStateException` and `14.76 ms` bin-monitor stalls.
-3. **Story 3 — Shared-Nothing Architectures vs. Wait-Free Shared Maps (`16T`):**
-   - Envoy-style **`RcuSnapshotDirectory`** reaches **`1,358.53 M/s`** (`16T` viral reads, `0` atomic RMWs), trading off Copy-on-Write update latency (`1.75 ms` at `64K`, `46.85 ms` at `512K`).
-   - ScyllaDB/DragonflyDB-style **`ShardPerCoreSessionEngine`** reaches **`420.31 M/s`** with key-affine ingress (`-96%` `dTLB` misses vs. `folly_simd`) and **`194.61 M/s`** over a `16×16` SPSC mesh—while exposing its exact failure mode under a `100%` 1-key hot-read burst (`126.35 M/s` owner-core cap vs. **`1,230.45 M/s`** on `folly_chm_simd` and **`3,551.04 M/s`** on Java 25 `ConcurrentHashMap`).
+1. **Workflow 1 — Sharing a Single-Threaded Route Cache (`524,288` Aged `64B` Entries):**
+   - `std::shared_mutex` turns a `21 ns` single-core Zipfian lookup (`48.12 M/s`) into `4.5 µs` of wasted CPU core time (**`3.56 M/s`** across 16 cores) via shared reader-counter writes, while `256`-shard `absl::flat_hash_map` delivers **`115.52 M/s`** uniform (`14 ns`, `0.54 ms` max resize) before trading off empty-table RAM and hot-tenant spikes (`21.76 M/s`). On uniform `95R/5W` reads, inline **`boost::concurrent_flat_map`** leads at **`239.82 M/s`**.
+2. **Workflow 2 — Per-Node Connection Churn & RFC 9000 QUIC Connection Migration (`50R/25I/25E`):**
+   - Live reproducers (`live_concurrency_traps`) show how holding two `tbb::concurrent_hash_map::accessor` handles freezes all 8 threads after **`981`** migrations unless canonically ordered via `std::minmax` (`22.90 ms`), contrasted with `boost::concurrent_flat_map::visit` short closures (`32.96 ms`, **`99.95 M/s`** uniform churn & **`160.68 M/s`** @ 8T)—alongside Boost's explicit trade-offs (`62.36 ms` unreserved growth stall and `256B` `boost::concurrent_node_map` cutting RAM **`-70%`**: `76.2 MiB` vs. `251.3 MiB`).
+3. **Workflow 3 — Surviving Hot-Key Spikes & Paying for Safe Reclamation:**
+   - ThreadSanitizer (`live_unsafe_erase_tsan_repro`) proves why unlinking without deferred reclamation races lock-free readers. Under a `25%` hot-route spike, **Java 25 `ConcurrentHashMap`** (**`328.93 M/s`**, `-12.3%` live heap with `-XX:+UseCompactObjectHeaders`) and **Meta Folly `ConcurrentHashMapSIMD`** (**`325.47 M/s`**, `1.22 IPC` via Hazard Pointers) scale cleanly across both CCDs—while Hazard Pointer node retirement makes Folly `5x` slower than inline Boost on heavy write churn (`19.75 M/s`), and Java's `computeIfAbsent` RPC bin-monitor trap stalls colliding puts for **`14,742 µs`**.
+4. **Workflow 4 — Rethinking Data Ownership (`RcuSnapshotDirectory` & `ShardPerCoreConnectionEngine`):**
+   - Envoy-style **`RcuSnapshotDirectory`** reaches **`2,065.61 M/s`** viral reads (paid for by `2x` swap RAM and `44.04 ms` CoW publish at `512K` routes); Seastar-style **`ShardPerCoreConnectionEngine`** reaches **`436.22 M/s`** key-affine (`-95%` `dTLB` misses vs. Folly) and **`188.91 M/s`** over a `16×16` SPSC mesh—yet caps on 1 owner core (`126.14 M/s`) under a `100%` single-hot-key burst where **`folly_chm_simd` (`1,432.81 M/s`)** and **Java 25 (`3,339.75 M/s`)** scale across all 16 cores.
 
 ---
 
@@ -51,10 +48,10 @@ bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:live_concur
 bazel run -c opt --copt=-fsanitize=thread --linkopt=-fsanitize=thread --copt=-g \
   //episodes/high_performance/19_concurrent_hash_maps:live_unsafe_erase_tsan_repro
 
-# 3. Run C++20 bare-metal challenge modes (Story 1, Story 2, Story 3, isolated VmRSS)
-bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=story1_scaling
-bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=story2_churn
-bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=story3_shared_nothing
+# 3. Run C++20 bare-metal workflow challenge modes & isolated VmRSS audit
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=workflow1_route_cache
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=workflow2_connection_churn
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=workflow4_ownership
 bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=rss_isolated --engine=boost_flat --keys=1000000
 
 # 4. Run Java 25 LTS ConcurrentHashMap parity suite, traps & JEP 519 Compact Object Headers audit

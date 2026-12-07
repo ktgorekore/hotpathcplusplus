@@ -27,22 +27,33 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
- * Episode 19 Java 25 LTS forensic benchmark &amp; production concurrency trap suite for {@code
- * CloudEdgeGateway}.
+ * Episode 19 Java 25 LTS gateway workflow benchmark &amp; {@code computeIfAbsent} trap suite for
+ * {@code CloudEdgeGateway}.
  *
- * <p>Mirrors the C++20 {@code challenge.cc} workloads bit-for-bit (SplitMix64 key generation, YCSB
- * Scrambled Zipfian {@code s = 0.99}, Viral Single-Key Surge {@code 25%}, pre-timed heap aging,
- * {@code 50R/25I/25E} session eviction churn, unreserved 16-thread cooperative resize tail latency,
- * isolated {@code VmRSS} under standard &amp; {@code JEP 519} Compact Object Headers, and live
- * {@code computeIfAbsent} bin-lock / recursive-update demonstrations).
+ * <p>Mirrors the C++20 {@code challenge.cc} stateless-safe gateway workflows bit-for-bit:
+ *
+ * <ul>
+ *   <li>Workflow 1 ({@code RoutePolicyCache}): Read-through local cache of route and tenant
+ *       policies backed by the control plane across Uniform, YCSB Zipfian ({@code s = 0.99}), and
+ *       Hot-Route Spike ({@code 25%} of lookups hitting one popular route).
+ *   <li>Workflow 2 ({@code ConnectionRateTable}): Ephemeral per-node active HTTP/2 &amp; QUIC
+ *       stream and local DDoS token-bucket rate-limiter churn ({@code 40%} read, {@code 10%}
+ *       in-place token decrement, {@code 25%} new stream insert, {@code 25%} disconnect/TTL erase),
+ *       plus cooperative {@code helpTransfer} resize tail latency and {@code JEP 519} Compact
+ *       Object Headers memory audit.
+ *   <li>Workflow 3 ({@code computeIfAbsent} Read-Through Cache Miss Traps): Demonstrates why
+ *       fetching from the control plane over a blocking RPC or querying a fallback policy key
+ *       inside {@code computeIfAbsent} stalls colliding keys or throws {@code
+ *       IllegalStateException: Recursive update}.
+ * </ul>
  */
 public final class JavaConcurrentMapForensics {
 
-  /** Deterministic seed for Story 1 Tenant Feature-Flag dataset. */
+  /** Deterministic seed for read-through Route Policy Cache keys. */
   public static final long SEED_POLICIES = 0x504F4C49435919L;
 
-  /** Deterministic seed for Story 2 Session Eviction Cache dataset. */
-  public static final long SEED_SESSIONS = 0x53455353494F4E19L;
+  /** Deterministic seed for per-node Connection & Rate-Limit keys. */
+  public static final long SEED_CONNECTIONS = 0x434F4E4E524154L;
 
   /** Deterministic seed for pre-timed heap aging fragmentation noise. */
   public static final long SEED_HEAP_AGING = 0x4147454448454150L;
@@ -99,130 +110,131 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Composite 16B payload key matching C++20 {@code TenantPolicyKey}.
+   * Composite 16B route key matching C++20 {@code RoutePolicyKey}.
    *
    * @param tenantId hashed tenant identifier
-   * @param routeGroupId route group bucket identifier
+   * @param routeId route identifier
    */
-  public record TenantPolicyKey(long tenantId, long routeGroupId) {
+  public record RoutePolicyKey(long tenantId, long routeId) {
     @Override
     public int hashCode() {
       long h1 = splitMix64(tenantId);
-      long h2 = splitMix64(routeGroupId ^ 0xD6E8FEB86659FD93L);
+      long h2 = splitMix64(routeId ^ 0xD6E8FEB86659FD93L);
       long mixed = splitMix64(h1 ^ h2);
       return (int) (mixed ^ (mixed >>> 32));
     }
   }
 
   /**
-   * Feature-flag &amp; rate-limit policy matching C++20 {@code FeaturePolicyValue}.
+   * Read-through route &amp; rate-tier policy matching C++20 {@code RoutePolicyValue}.
    *
-   * @param policyVersion monotonic policy revision
+   * @param policyRevision monotonic policy revision
    * @param rateLimitRps allowed requests per second
-   * @param burstTokens burst allowance tokens
-   * @param rolloutBitmap feature rollout mask
+   * @param burstCapacity burst allowance tokens
+   * @param featureBitmap feature rollout mask
    * @param circuitBreakerFlags circuit breaker state bits
-   * @param updatedEpochNs last update timestamp in nanoseconds
-   * @param regionFirstByte leading region tag byte
+   * @param syncedEpochNs last control-plane sync timestamp in nanoseconds
+   * @param clusterFirstByte leading upstream cluster byte
    */
-  public record FeaturePolicyValue(
-      long policyVersion,
+  public record RoutePolicyValue(
+      long policyRevision,
       int rateLimitRps,
-      int burstTokens,
-      long rolloutBitmap,
+      int burstCapacity,
+      long featureBitmap,
       long circuitBreakerFlags,
-      long updatedEpochNs,
-      byte regionFirstByte) {
+      long syncedEpochNs,
+      byte clusterFirstByte) {
     /**
      * Computes a deterministic 64-bit observation digest.
      *
-     * @return checksum contribution matching C++20 {@code FeaturePolicyValue::Digest}
+     * @return checksum contribution matching C++20 {@code RoutePolicyValue::Digest}
      */
     public long digest() {
-      return policyVersion
+      return policyRevision
           ^ (Integer.toUnsignedLong(rateLimitRps) << 16)
-          ^ (Integer.toUnsignedLong(burstTokens) << 32)
-          ^ rolloutBitmap
+          ^ (Integer.toUnsignedLong(burstCapacity) << 32)
+          ^ featureBitmap
           ^ circuitBreakerFlags
-          ^ Byte.toUnsignedLong(regionFirstByte);
+          ^ Byte.toUnsignedLong(clusterFirstByte);
     }
   }
 
   /**
-   * Session &amp; OAuth token record matching C++20 {@code SessionState}.
+   * Ephemeral per-node connection &amp; local token-bucket state matching C++20 {@code
+   * ConnectionRateState}.
    *
-   * @param sessionEpoch session generation epoch
-   * @param userId authenticated user identifier
-   * @param lastSeenNs last activity timestamp in nanoseconds
-   * @param quotaRemaining remaining rate quota
-   * @param requestsServed cumulative requests served
-   * @param authScopeFlags OAuth scope bitset
-   * @param statusCode HTTP status code
-   * @param deviceFirstByte leading device fingerprint byte
+   * @param connectedEpochNs connection open timestamp
+   * @param clientHash hashed client endpoint identifier
+   * @param lastPacketNs last packet timestamp in nanoseconds
+   * @param tokensRemaining remaining local token-bucket credits
+   * @param packetsForwarded cumulative packets forwarded on this stream
+   * @param streamFlags HTTP/2 or QUIC stream bitset
+   * @param protocolCode negotiated protocol status code
+   * @param alpnFirstByte leading ALPN protocol byte
    */
-  public record SessionState(
-      long sessionEpoch,
-      long userId,
-      long lastSeenNs,
-      long quotaRemaining,
-      long requestsServed,
-      int authScopeFlags,
-      int statusCode,
-      byte deviceFirstByte) {
+  public record ConnectionRateState(
+      long connectedEpochNs,
+      long clientHash,
+      long lastPacketNs,
+      long tokensRemaining,
+      long packetsForwarded,
+      int streamFlags,
+      int protocolCode,
+      byte alpnFirstByte) {
     /**
      * Computes a deterministic 64-bit verification digest.
      *
-     * @return checksum contribution matching C++20 {@code SessionState::Digest}
+     * @return checksum contribution matching C++20 {@code ConnectionRateState::Digest}
      */
     public long digest() {
-      return sessionEpoch
-          ^ userId
-          ^ quotaRemaining
-          ^ (requestsServed << 7)
-          ^ Integer.toUnsignedLong(authScopeFlags)
-          ^ Byte.toUnsignedLong(deviceFirstByte);
+      return connectedEpochNs
+          ^ clientHash
+          ^ tokensRemaining
+          ^ (packetsForwarded << 7)
+          ^ Integer.toUnsignedLong(streamFlags)
+          ^ Byte.toUnsignedLong(alpnFirstByte);
     }
 
     /**
-     * Returns an updated immutable {@code SessionState} with decremented quota and incremented
-     * request counter.
+     * Returns an updated immutable {@code ConnectionRateState} with decremented token bucket and
+     * incremented packet counter.
      *
-     * @return new {@code SessionState} snapshot
+     * @return updated {@code ConnectionRateState} snapshot
      */
-    public SessionState decrementQuota() {
-      long nextQuota = (quotaRemaining > 0) ? (quotaRemaining - 1) : 0;
-      return new SessionState(
-          sessionEpoch,
-          userId,
-          lastSeenNs,
-          nextQuota,
-          requestsServed + 1,
-          authScopeFlags,
-          statusCode,
-          deviceFirstByte);
+    public ConnectionRateState consumeToken() {
+      long nextTokens = (tokensRemaining > 0) ? (tokensRemaining - 1) : 0;
+      return new ConnectionRateState(
+          connectedEpochNs,
+          clientHash,
+          lastPacketNs,
+          nextTokens,
+          packetsForwarded + 1,
+          streamFlags,
+          protocolCode,
+          alpnFirstByte);
     }
   }
 
   /**
-   * Constructs a deterministic non-sequential {@code TenantPolicyKey} for a logical slot index.
+   * Constructs a deterministic non-sequential {@code RoutePolicyKey} for a logical slot index.
    *
    * @param slot logical index
-   * @return populated {@code TenantPolicyKey}
+   * @return populated {@code RoutePolicyKey}
    */
-  public static TenantPolicyKey makePolicyKey(long slot) {
+  public static RoutePolicyKey makePolicyKey(long slot) {
     long tid = splitMix64(slot ^ SEED_POLICIES);
-    long rg = splitMix64((slot + 1L) * 0x517CC1B727220A95L) & 0xFFFFL;
-    return new TenantPolicyKey(tid, rg);
+    long rid = splitMix64((slot + 1L) * 0x517CC1B727220A95L) & 0xFFFFL;
+    return new RoutePolicyKey(tid, rid);
   }
 
   /**
-   * Constructs an initial {@code FeaturePolicyValue} for logical slot {@code slot}.
+   * Constructs an initial {@code RoutePolicyValue} for logical slot {@code slot}.
    *
    * @param slot logical index
-   * @return populated {@code FeaturePolicyValue}
+   * @return populated {@code RoutePolicyValue}
    */
-  public static FeaturePolicyValue makePolicyValue(long slot) {
-    return new FeaturePolicyValue(
+  public static RoutePolicyValue makePolicyValue(long slot) {
+    return new RoutePolicyValue(
         1L + (slot & 0xFFL),
         (int) (500 + Long.remainderUnsigned(slot, 4500)),
         (int) (100 + Long.remainderUnsigned(slot, 900)),
@@ -233,23 +245,23 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Constructs a deterministic 64-bit session token ID for logical slot {@code slot}.
+   * Constructs a deterministic 64-bit connection/client-bucket ID for logical slot {@code slot}.
    *
-   * @param slot logical session index
-   * @return non-sequential 64-bit session key
+   * @param slot logical connection index
+   * @return non-sequential 64-bit connection key
    */
-  public static long makeSessionKey(long slot) {
-    return splitMix64(slot ^ SEED_SESSIONS);
+  public static long makeConnectionKey(long slot) {
+    return splitMix64(slot ^ SEED_CONNECTIONS);
   }
 
   /**
-   * Constructs an initial {@code SessionState} for logical slot {@code slot}.
+   * Constructs an initial {@code ConnectionRateState} for logical slot {@code slot}.
    *
-   * @param slot logical session index
-   * @return populated {@code SessionState}
+   * @param slot logical connection index
+   * @return populated {@code ConnectionRateState}
    */
-  public static SessionState makeSessionValue(long slot) {
-    return new SessionState(
+  public static ConnectionRateState makeConnectionValue(long slot) {
+    return new ConnectionRateState(
         1L + (slot & 0x3FL),
         1000000L + Long.remainderUnsigned(slot, 500000),
         1700000000000000000L + slot * 500L,
@@ -315,12 +327,12 @@ public final class JavaConcurrentMapForensics {
   public enum SkewMode {
     UNIFORM,
     ZIPF_099,
-    VIRAL_25PCT
+    HOT_ROUTE_25PCT
   }
 
-  /** Pre-generated Story 1 trace arrays per thread (avoids benchmark harness boxing overhead). */
+  /** Pre-generated Workflow 1 route policy trace arrays per thread. */
   public static final class PolicyThreadTrace {
-    public final TenantPolicyKey[] keys;
+    public final RoutePolicyKey[] keys;
     public final int[] newRps;
     public final byte[] kinds; // 0 = Read, 1 = Upsert
 
@@ -330,25 +342,25 @@ public final class JavaConcurrentMapForensics {
      * @param len number of trace operations
      */
     public PolicyThreadTrace(int len) {
-      this.keys = new TenantPolicyKey[len];
+      this.keys = new RoutePolicyKey[len];
       this.newRps = new int[len];
       this.kinds = new byte[len];
     }
   }
 
-  /** Pre-generated Story 2 session churn trace arrays per thread. */
-  public static final class SessionThreadTrace {
+  /** Pre-generated Workflow 2 connection &amp; rate-limit churn trace arrays per thread. */
+  public static final class ConnectionThreadTrace {
     public final long[] rawKeys;
     public final Long[] preBoxedKeys;
     public final long[] args;
-    public final byte[] kinds; // 0 = Read, 1 = Upsert, 2 = Erase, 3 = UpdateQuota
+    public final byte[] kinds; // 0 = Read, 1 = Upsert, 2 = Erase, 3 = ConsumeToken
 
     /**
-     * Allocates session churn trace arrays for {@code len} operations.
+     * Allocates connection churn trace arrays for {@code len} operations.
      *
      * @param len number of trace operations
      */
-    public SessionThreadTrace(int len) {
+    public ConnectionThreadTrace(int len) {
       this.rawKeys = new long[len];
       this.preBoxedKeys = new Long[len];
       this.args = new long[len];
@@ -357,7 +369,7 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Pre-generates Story 1 policy directory traces matching C++20 {@code BuildPolicyTraces}.
+   * Pre-generates Workflow 1 route policy cache traces matching C++20 {@code BuildPolicyTraces}.
    *
    * @param numThreads worker thread count
    * @param opsPerThread operations per thread
@@ -369,8 +381,8 @@ public final class JavaConcurrentMapForensics {
   public static PolicyThreadTrace[] buildPolicyTraces(
       int numThreads, int opsPerThread, int numKeys, SkewMode skew, int writePct) {
     YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(numKeys, 0.99);
-    TenantPolicyKey viralKey = makePolicyKey(0);
-    TenantPolicyKey[] canonicalKeys = new TenantPolicyKey[numKeys];
+    RoutePolicyKey hotRouteKey = makePolicyKey(0);
+    RoutePolicyKey[] canonicalKeys = new RoutePolicyKey[numKeys];
     for (int i = 0; i < numKeys; i++) {
       canonicalKeys[i] = makePolicyKey(i);
     }
@@ -385,9 +397,9 @@ public final class JavaConcurrentMapForensics {
         boolean isMiss =
             !isWrite
                 && Long.remainderUnsigned(rng.nextU64(), 100) < 20
-                && skew != SkewMode.VIRAL_25PCT;
+                && skew != SkewMode.HOT_ROUTE_25PCT;
 
-        TenantPolicyKey k;
+        RoutePolicyKey k;
         if (isMiss) {
           long missSlot = numKeys + Long.remainderUnsigned(rng.nextU64(), numKeys);
           k = makePolicyKey(missSlot);
@@ -397,7 +409,7 @@ public final class JavaConcurrentMapForensics {
           k = canonicalKeys[zipf.nextIndex(rng)];
         } else {
           if (!isWrite && Long.remainderUnsigned(rng.nextU64(), 4) == 0) {
-            k = viralKey;
+            k = hotRouteKey;
           } else {
             k = canonicalKeys[zipf.nextIndex(rng)];
           }
@@ -412,32 +424,33 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Pre-generates Story 2 session eviction churn traces matching C++20 {@code
-   * BuildSessionChurnTraces}.
+   * Pre-generates Workflow 2 connection churn traces matching C++20 {@code
+   * BuildConnectionChurnTraces}.
    *
    * @param numThreads worker thread count
    * @param opsPerThread operations per thread
-   * @param initialKeys initial active session count
+   * @param initialKeys initial active connection count
    * @param skew key distribution regime
-   * @return per-thread session churn trace array
+   * @return per-thread connection churn trace array
    */
-  public static SessionThreadTrace[] buildSessionTraces(
+  public static ConnectionThreadTrace[] buildConnectionTraces(
       int numThreads, int opsPerThread, int initialKeys, SkewMode skew) {
     int universe = initialKeys * 2;
     YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(universe, 0.99);
-    long viralKey = makeSessionKey(0);
+    long hotKey = makeConnectionKey(0);
     Long[] canonicalBoxed = new Long[universe];
     long[] canonicalRaw = new long[universe];
     for (int i = 0; i < universe; i++) {
-      long rk = makeSessionKey(i);
+      long rk = makeConnectionKey(i);
       canonicalRaw[i] = rk;
       canonicalBoxed[i] = Long.valueOf(rk);
     }
 
-    SessionThreadTrace[] traces = new SessionThreadTrace[numThreads];
+    ConnectionThreadTrace[] traces = new ConnectionThreadTrace[numThreads];
     for (int t = 0; t < numThreads; t++) {
-      DeterministicRng rng = new DeterministicRng(SEED_SESSIONS ^ ((t + 1L) * 0xBF58476D1CE4E5B9L));
-      SessionThreadTrace tr = new SessionThreadTrace(opsPerThread);
+      DeterministicRng rng =
+          new DeterministicRng(SEED_CONNECTIONS ^ ((t + 1L) * 0xBF58476D1CE4E5B9L));
+      ConnectionThreadTrace tr = new ConnectionThreadTrace(opsPerThread);
       for (int i = 0; i < opsPerThread; i++) {
         long opRoll = Long.remainderUnsigned(rng.nextU64(), 100);
         byte kind;
@@ -452,10 +465,10 @@ public final class JavaConcurrentMapForensics {
         }
 
         int idx;
-        if (skew == SkewMode.VIRAL_25PCT
+        if (skew == SkewMode.HOT_ROUTE_25PCT
             && kind == 0
             && Long.remainderUnsigned(rng.nextU64(), 2) == 0) {
-          tr.rawKeys[i] = viralKey;
+          tr.rawKeys[i] = hotKey;
           tr.preBoxedKeys[i] = canonicalBoxed[0];
         } else {
           idx =
@@ -474,15 +487,14 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Populates {@code numKeys} policy entries and optionally ages the JVM heap before clearing
-   * transient setup buffers.
+   * Populates {@code numKeys} route policy entries and optionally ages the JVM heap before timing.
    *
    * @param map target policy map
    * @param numKeys initial entry count
    * @param ageHeap whether to interleave transient fragmentation allocations
    */
   public static void populateAgedPolicyChm(
-      Map<TenantPolicyKey, FeaturePolicyValue> map, int numKeys, boolean ageHeap) {
+      Map<RoutePolicyKey, RoutePolicyValue> map, int numKeys, boolean ageHeap) {
     List<byte[]> retainedNoise = ageHeap ? new ArrayList<>(numKeys / 8) : List.of();
     DeterministicRng rng = new DeterministicRng(SEED_HEAP_AGING);
     for (int i = 0; i < numKeys; i++) {
@@ -502,18 +514,18 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Populates {@code numKeys} session entries and optionally ages the JVM heap before timing.
+   * Populates {@code numKeys} connection entries and optionally ages the JVM heap before timing.
    *
-   * @param map target session map
+   * @param map target connection map
    * @param numKeys initial entry count
    * @param ageHeap whether to interleave transient fragmentation allocations
    */
-  public static void populateAgedSessionChm(
-      ConcurrentHashMap<Long, SessionState> map, int numKeys, boolean ageHeap) {
+  public static void populateAgedConnectionChm(
+      ConcurrentHashMap<Long, ConnectionRateState> map, int numKeys, boolean ageHeap) {
     List<byte[]> retainedNoise = ageHeap ? new ArrayList<>(numKeys / 8) : List.of();
     DeterministicRng rng = new DeterministicRng(SEED_HEAP_AGING);
     for (int i = 0; i < numKeys; i++) {
-      map.put(Long.valueOf(makeSessionKey(i)), makeSessionValue(i));
+      map.put(Long.valueOf(makeConnectionKey(i)), makeConnectionValue(i));
       if (ageHeap && (i & 3) == 0) {
         byte[] noise = new byte[64 + (int) Long.remainderUnsigned(rng.nextU64(), 256)];
         noise[0] = (byte) i;
@@ -538,7 +550,7 @@ public final class JavaConcurrentMapForensics {
   public record RunResult(double mOpsPerSec, long checksum, int finalSize) {}
 
   /**
-   * Executes Story 1 on {@code ConcurrentHashMap} (lock-free {@code tabAt} reads).
+   * Executes Workflow 1 on {@code ConcurrentHashMap} (lock-free {@code tabAt} reads).
    *
    * @param map populated policy map under test
    * @param traces per-thread pre-generated operation traces
@@ -546,7 +558,7 @@ public final class JavaConcurrentMapForensics {
    * @throws Exception if barrier synchronization or worker join is interrupted
    */
   public static RunResult executeChmPolicyWorkload(
-      ConcurrentHashMap<TenantPolicyKey, FeaturePolicyValue> map, PolicyThreadTrace[] traces)
+      ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> map, PolicyThreadTrace[] traces)
       throws Exception {
     int nThreads = traces.length;
     CyclicBarrier barrier = new CyclicBarrier(nThreads + 1);
@@ -568,23 +580,23 @@ public final class JavaConcurrentMapForensics {
                     long acc = 0;
                     for (int i = 0; i < tr.keys.length; i++) {
                       if (tr.kinds[i] == 0) {
-                        FeaturePolicyValue v = map.get(tr.keys[i]);
+                        RoutePolicyValue v = map.get(tr.keys[i]);
                         if (v != null) {
                           acc ^= v.digest();
                         }
                       } else {
                         int rps = tr.newRps[i];
-                        FeaturePolicyValue base = makePolicyValue(rps);
+                        RoutePolicyValue base = makePolicyValue(rps);
                         map.put(
                             tr.keys[i],
-                            new FeaturePolicyValue(
-                                base.policyVersion(),
+                            new RoutePolicyValue(
+                                base.policyRevision(),
                                 rps,
-                                base.burstTokens(),
-                                base.rolloutBitmap(),
+                                base.burstCapacity(),
+                                base.featureBitmap(),
                                 base.circuitBreakerFlags(),
-                                base.updatedEpochNs(),
-                                base.regionFirstByte()));
+                                base.syncedEpochNs(),
+                                base.clusterFirstByte()));
                         acc ^= rps;
                       }
                     }
@@ -607,7 +619,7 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Executes Story 1 on a {@code ReentrantReadWriteLock}-guarded {@code HashMap} baseline.
+   * Executes Workflow 1 on a {@code ReentrantReadWriteLock}-guarded {@code HashMap} baseline.
    *
    * @param map populated policy map
    * @param rwLock shared read-write lock protecting {@code map}
@@ -616,7 +628,7 @@ public final class JavaConcurrentMapForensics {
    * @throws Exception if barrier synchronization or worker join is interrupted
    */
   public static RunResult executeRwLockPolicyWorkload(
-      HashMap<TenantPolicyKey, FeaturePolicyValue> map,
+      HashMap<RoutePolicyKey, RoutePolicyValue> map,
       ReentrantReadWriteLock rwLock,
       PolicyThreadTrace[] traces)
       throws Exception {
@@ -644,7 +656,7 @@ public final class JavaConcurrentMapForensics {
                       if (tr.kinds[i] == 0) {
                         rLock.lock();
                         try {
-                          FeaturePolicyValue v = map.get(tr.keys[i]);
+                          RoutePolicyValue v = map.get(tr.keys[i]);
                           if (v != null) {
                             acc ^= v.digest();
                           }
@@ -653,7 +665,7 @@ public final class JavaConcurrentMapForensics {
                         }
                       } else {
                         int rps = tr.newRps[i];
-                        FeaturePolicyValue v = makePolicyValue(rps);
+                        RoutePolicyValue v = makePolicyValue(rps);
                         wLock.lock();
                         try {
                           map.put(tr.keys[i], v);
@@ -682,17 +694,17 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Executes Story 2 session eviction churn on {@code ConcurrentHashMap}.
+   * Executes Workflow 2 connection &amp; rate-limit churn on {@code ConcurrentHashMap}.
    *
-   * @param map populated session map under test
-   * @param traces per-thread pre-generated session churn traces
+   * @param map populated connection map under test
+   * @param traces per-thread pre-generated connection churn traces
    * @param autoBoxRawLong when {@code true}, boxes raw {@code long} keys on every op
    * @return throughput, verification checksum, and final entry count
    * @throws Exception if barrier synchronization or worker join is interrupted
    */
-  public static RunResult executeChmSessionChurn(
-      ConcurrentHashMap<Long, SessionState> map,
-      SessionThreadTrace[] traces,
+  public static RunResult executeChmConnectionChurn(
+      ConcurrentHashMap<Long, ConnectionRateState> map,
+      ConnectionThreadTrace[] traces,
       boolean autoBoxRawLong)
       throws Exception {
     int nThreads = traces.length;
@@ -711,24 +723,24 @@ public final class JavaConcurrentMapForensics {
                     } catch (Exception e) {
                       throw new RuntimeException(e);
                     }
-                    SessionThreadTrace tr = traces[tid];
+                    ConnectionThreadTrace tr = traces[tid];
                     long acc = 0;
                     for (int i = 0; i < tr.rawKeys.length; i++) {
                       Long key = autoBoxRawLong ? Long.valueOf(tr.rawKeys[i]) : tr.preBoxedKeys[i];
                       byte kind = tr.kinds[i];
                       if (kind == 0) {
-                        SessionState s = map.get(key);
-                        if (s != null) {
-                          acc ^= s.digest();
+                        ConnectionRateState c = map.get(key);
+                        if (c != null) {
+                          acc ^= c.digest();
                         }
                       } else if (kind == 3) {
-                        SessionState updated =
-                            map.computeIfPresent(key, (k, old) -> old.decrementQuota());
+                        ConnectionRateState updated =
+                            map.computeIfPresent(key, (k, old) -> old.consumeToken());
                         if (updated != null) {
-                          acc ^= updated.quotaRemaining();
+                          acc ^= updated.tokensRemaining();
                         }
                       } else if (kind == 1) {
-                        map.put(key, makeSessionValue(tr.args[i]));
+                        map.put(key, makeConnectionValue(tr.args[i]));
                         acc ^= 1L;
                       } else {
                         if (map.remove(key) != null) {
@@ -755,8 +767,7 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Reads current process Resident Set Size ({@code VmRSS}) from {@code /proc/self/status}, falling
-   * back to JVM used heap bytes if unavailable.
+   * Reads current process Resident Set Size ({@code VmRSS}) from {@code /proc/self/status}.
    *
    * @return resident memory in bytes
    */
@@ -782,12 +793,13 @@ public final class JavaConcurrentMapForensics {
     return copy[copy.length / 2];
   }
 
-  private static void runStory1Scaling(int numKeys, int opsPerThread, int iters) throws Exception {
+  private static void runWorkflow1RouteCache(int numKeys, int opsPerThread, int iters)
+      throws Exception {
     int[] threadCounts = {1, 2, 4, 8, 16};
 
     // C2 JIT Warmup
     {
-      ConcurrentHashMap<TenantPolicyKey, FeaturePolicyValue> warm = new ConcurrentHashMap<>(16384);
+      ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> warm = new ConcurrentHashMap<>(16384);
       populateAgedPolicyChm(warm, 8192, false);
       PolicyThreadTrace[] wt = buildPolicyTraces(4, 25000, 8192, SkewMode.ZIPF_099, 5);
       for (int w = 0; w < 3; w++) {
@@ -796,10 +808,16 @@ public final class JavaConcurrentMapForensics {
     }
 
     for (SkewMode skew : SkewMode.values()) {
-      int writePct = (skew == SkewMode.VIRAL_25PCT) ? 1 : 5;
+      int writePct = (skew == SkewMode.HOT_ROUTE_25PCT) ? 1 : 5;
+      String label =
+          switch (skew) {
+            case UNIFORM -> "Uniform";
+            case ZIPF_099 -> "Zipf_s0.99";
+            case HOT_ROUTE_25PCT -> "HotRoute_25pct";
+          };
       System.out.printf(
-          "%n=== JAVA 25 STORY 1 POLICY DIRECTORY (%s, %dR/%dW, keys=%d, ops/T=%d) ===%n",
-          skew.name(), 100 - writePct, writePct, numKeys, opsPerThread);
+          "%n=== JAVA 25 WORKFLOW 1 ROUTE POLICY CACHE (%s, %dR/%dW, keys=%d, ops/T=%d) ===%n",
+          label, 100 - writePct, writePct, numKeys, opsPerThread);
       System.out.printf(
           "%-28s | %9s | %9s | %9s | %9s | %9s%n",
           "Engine", "1T (M/s)", "2T (M/s)", "4T (M/s)", "8T CCD0", "16T 2CCD");
@@ -814,7 +832,7 @@ public final class JavaConcurrentMapForensics {
       // 1. ReentrantReadWriteLock + HashMap
       double[] rwMops = new double[threadCounts.length];
       for (int idx = 0; idx < threadCounts.length; idx++) {
-        HashMap<TenantPolicyKey, FeaturePolicyValue> hm = new HashMap<>(numKeys * 2);
+        HashMap<RoutePolicyKey, RoutePolicyValue> hm = new HashMap<>(numKeys * 2);
         populateAgedPolicyChm(hm, numKeys, false);
         ReentrantReadWriteLock rwl = new ReentrantReadWriteLock();
         double[] reps = new double[iters];
@@ -827,135 +845,124 @@ public final class JavaConcurrentMapForensics {
           "%-28s | %9.2f | %9.2f | %9.2f | %9.2f | %9.2f%n",
           "java_rwlock_hashmap", rwMops[0], rwMops[1], rwMops[2], rwMops[3], rwMops[4]);
 
-      // 2. ConcurrentHashMap (Fresh TLAB vs Pre-Aged Heap)
-      for (boolean aged : new boolean[] {false, true}) {
-        double[] chmMops = new double[threadCounts.length];
-        for (int idx = 0; idx < threadCounts.length; idx++) {
-          ConcurrentHashMap<TenantPolicyKey, FeaturePolicyValue> chm =
-              new ConcurrentHashMap<>(numKeys * 2);
-          populateAgedPolicyChm(chm, numKeys, aged);
-          double[] reps = new double[iters];
-          for (int r = 0; r < iters; r++) {
-            reps[r] = executeChmPolicyWorkload(chm, tracesByTc[idx]).mOpsPerSec();
-          }
-          chmMops[idx] = median(reps);
+      // 2. ConcurrentHashMap on Pre-Aged Heap
+      double[] chmMops = new double[threadCounts.length];
+      for (int idx = 0; idx < threadCounts.length; idx++) {
+        ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> chm =
+            new ConcurrentHashMap<>(numKeys * 2);
+        populateAgedPolicyChm(chm, numKeys, true);
+        double[] reps = new double[iters];
+        for (int r = 0; r < iters; r++) {
+          reps[r] = executeChmPolicyWorkload(chm, tracesByTc[idx]).mOpsPerSec();
         }
-        System.out.printf(
-            "%-28s | %9.2f | %9.2f | %9.2f | %9.2f | %9.2f%n",
-            aged ? "java25_chm_aged_heap" : "java25_chm_fresh_tlab",
-            chmMops[0],
-            chmMops[1],
-            chmMops[2],
-            chmMops[3],
-            chmMops[4]);
+        chmMops[idx] = median(reps);
       }
+      System.out.printf(
+          "%-28s | %9.2f | %9.2f | %9.2f | %9.2f | %9.2f%n",
+          "java25_chm_aged_heap", chmMops[0], chmMops[1], chmMops[2], chmMops[3], chmMops[4]);
     }
   }
 
-  private static void runStory2Churn(int numKeys, int opsPerThread, int iters) throws Exception {
+  private static void runWorkflow2ConnectionChurn(int numKeys, int opsPerThread, int iters)
+      throws Exception {
     int[] threadCounts = {1, 4, 8, 16};
 
     // Warmup
     {
-      ConcurrentHashMap<Long, SessionState> warm = new ConcurrentHashMap<>(16384);
-      populateAgedSessionChm(warm, 8192, false);
-      SessionThreadTrace[] wt = buildSessionTraces(4, 25000, 8192, SkewMode.UNIFORM);
+      ConcurrentHashMap<Long, ConnectionRateState> warm = new ConcurrentHashMap<>(16384);
+      populateAgedConnectionChm(warm, 8192, false);
+      ConnectionThreadTrace[] wt = buildConnectionTraces(4, 25000, 8192, SkewMode.UNIFORM);
       for (int w = 0; w < 3; w++) {
-        executeChmSessionChurn(warm, wt, true);
+        executeChmConnectionChurn(warm, wt, true);
       }
     }
 
     for (SkewMode skew : new SkewMode[] {SkewMode.UNIFORM, SkewMode.ZIPF_099}) {
+      String label = (skew == SkewMode.UNIFORM) ? "Uniform" : "Zipf_s0.99";
       System.out.printf(
-          "%n=== JAVA 25 STORY 2 SESSION EVICTION CHURN (%s, 50R/25I/25E, init=%d) ===%n",
-          skew.name(), numKeys);
+          "%n=== JAVA 25 WORKFLOW 2 CONNECTION & RATE-LIMIT CHURN (%s, 50R/25I/25E, init=%d)"
+              + " ===%n",
+          label, numKeys);
       System.out.printf(
           "%-28s | %9s | %9s | %9s | %9s%n",
           "Engine", "1T (M/s)", "4T (M/s)", "8T CCD0", "16T 2CCD");
       System.out.println("-".repeat(76));
 
-      SessionThreadTrace[][] tracesByTc = new SessionThreadTrace[threadCounts.length][];
+      ConnectionThreadTrace[][] tracesByTc = new ConnectionThreadTrace[threadCounts.length][];
       for (int idx = 0; idx < threadCounts.length; idx++) {
-        tracesByTc[idx] = buildSessionTraces(threadCounts[idx], opsPerThread, numKeys, skew);
+        tracesByTc[idx] = buildConnectionTraces(threadCounts[idx], opsPerThread, numKeys, skew);
       }
 
-      for (boolean autoBox : new boolean[] {false, true}) {
-        double[] mops = new double[threadCounts.length];
-        for (int idx = 0; idx < threadCounts.length; idx++) {
-          double[] reps = new double[iters];
-          for (int r = 0; r < iters; r++) {
-            ConcurrentHashMap<Long, SessionState> chm = new ConcurrentHashMap<>(numKeys * 2);
-            populateAgedSessionChm(chm, numKeys, true);
-            reps[r] = executeChmSessionChurn(chm, tracesByTc[idx], autoBox).mOpsPerSec();
-          }
-          mops[idx] = median(reps);
+      double[] mops = new double[threadCounts.length];
+      for (int idx = 0; idx < threadCounts.length; idx++) {
+        double[] reps = new double[iters];
+        for (int r = 0; r < iters; r++) {
+          ConcurrentHashMap<Long, ConnectionRateState> chm = new ConcurrentHashMap<>(numKeys * 2);
+          populateAgedConnectionChm(chm, numKeys, true);
+          reps[r] = executeChmConnectionChurn(chm, tracesByTc[idx], false).mOpsPerSec();
         }
-        System.out.printf(
-            "%-28s | %9.2f | %9.2f | %9.2f | %9.2f%n",
-            autoBox ? "java25_chm_autobox_long" : "java25_chm_preboxed_key",
-            mops[0],
-            mops[1],
-            mops[2],
-            mops[3]);
+        mops[idx] = median(reps);
       }
+      System.out.printf(
+          "%-28s | %9.2f | %9.2f | %9.2f | %9.2f%n",
+          "java25_chm", mops[0], mops[1], mops[2], mops[3]);
     }
 
-    // Also run Story 3 Viral 25% & 100% 1-Key Read comparison on Java 25 CHM
-    SessionThreadTrace[] viralTraces =
-        buildSessionTraces(16, opsPerThread, numKeys, SkewMode.VIRAL_25PCT);
-    SessionThreadTrace[] oneKeyTraces = new SessionThreadTrace[16];
-    Long hotBoxed = Long.valueOf(makeSessionKey(0));
-    long hotRaw = makeSessionKey(0);
+    // Also run Workflow 4 Hot 25% & 100% 1-Key Read comparison on Java 25 CHM
+    ConnectionThreadTrace[] hot25Traces =
+        buildConnectionTraces(16, opsPerThread, numKeys, SkewMode.HOT_ROUTE_25PCT);
+    ConnectionThreadTrace[] oneKeyTraces = new ConnectionThreadTrace[16];
+    Long hotBoxed = Long.valueOf(makeConnectionKey(0));
+    long hotRaw = makeConnectionKey(0);
     for (int t = 0; t < 16; t++) {
-      SessionThreadTrace st = new SessionThreadTrace(opsPerThread);
-      Arrays.fill(st.rawKeys, hotRaw);
-      Arrays.fill(st.preBoxedKeys, hotBoxed);
-      Arrays.fill(st.kinds, (byte) 0);
-      oneKeyTraces[t] = st;
+      ConnectionThreadTrace ct = new ConnectionThreadTrace(opsPerThread);
+      Arrays.fill(ct.rawKeys, hotRaw);
+      Arrays.fill(ct.preBoxedKeys, hotBoxed);
+      Arrays.fill(ct.kinds, (byte) 0);
+      oneKeyTraces[t] = ct;
     }
 
-    ConcurrentHashMap<Long, SessionState> chmV = new ConcurrentHashMap<>(numKeys * 2);
-    populateAgedSessionChm(chmV, numKeys, true);
-    double[] rv = new double[iters];
+    ConcurrentHashMap<Long, ConnectionRateState> chmH = new ConcurrentHashMap<>(numKeys * 2);
+    populateAgedConnectionChm(chmH, numKeys, true);
+    double[] rh = new double[iters];
     for (int r = 0; r < iters; r++) {
-      rv[r] = executeChmSessionChurn(chmV, viralTraces, false).mOpsPerSec();
+      rh[r] = executeChmConnectionChurn(chmH, hot25Traces, false).mOpsPerSec();
     }
 
-    ConcurrentHashMap<Long, SessionState> chm1 = new ConcurrentHashMap<>(numKeys * 2);
-    populateAgedSessionChm(chm1, numKeys, true);
+    ConcurrentHashMap<Long, ConnectionRateState> chm1 = new ConcurrentHashMap<>(numKeys * 2);
+    populateAgedConnectionChm(chm1, numKeys, true);
     double[] r1 = new double[iters];
     for (int r = 0; r < iters; r++) {
-      r1[r] = executeChmSessionChurn(chm1, oneKeyTraces, false).mOpsPerSec();
+      r1[r] = executeChmConnectionChurn(chm1, oneKeyTraces, false).mOpsPerSec();
     }
 
     System.out.printf(
-        "%nJAVA25_SKEW_CHECK | Viral25pct: %8.2f M/s | 100pct_1Key_Read: %8.2f M/s%n",
-        median(rv), median(r1));
+        "%nJAVA25_SKEW_CHECK | Hot25pct: %8.2f M/s | 100pct_1Key_Read: %8.2f M/s%n",
+        median(rh), median(r1));
   }
 
   private static void runResizeTail() throws Exception {
     final int nThreads = 16;
     final int insertsPerThread = 65536; // 1,048,576 total inserts
     Long[][] keys = new Long[nThreads][insertsPerThread];
-    SessionState[][] vals = new SessionState[nThreads][insertsPerThread];
+    ConnectionRateState[][] vals = new ConnectionRateState[nThreads][insertsPerThread];
     for (int t = 0; t < nThreads; t++) {
       int base = t * insertsPerThread;
       for (int i = 0; i < insertsPerThread; i++) {
-        keys[t][i] = Long.valueOf(makeSessionKey(base + i));
-        vals[t][i] = makeSessionValue(base + i);
+        keys[t][i] = Long.valueOf(makeConnectionKey(base + i));
+        vals[t][i] = makeConnectionValue(base + i);
       }
     }
 
-    // Warmup cooperative transfer()
     for (int w = 0; w < 2; w++) {
-      ConcurrentHashMap<Long, SessionState> warm = new ConcurrentHashMap<>(64);
+      ConcurrentHashMap<Long, ConnectionRateState> warm = new ConcurrentHashMap<>(64);
       for (int i = 0; i < 32768; i++) {
         warm.put(keys[0][i], vals[0][i]);
       }
     }
     System.gc();
 
-    ConcurrentHashMap<Long, SessionState> map = new ConcurrentHashMap<>(64);
+    ConcurrentHashMap<Long, ConnectionRateState> map = new ConcurrentHashMap<>(64);
     int[][] latNs = new int[nThreads][insertsPerThread];
     CyclicBarrier barrier = new CyclicBarrier(nThreads + 1);
     Thread[] workers = new Thread[nThreads];
@@ -1008,44 +1015,45 @@ public final class JavaConcurrentMapForensics {
   }
 
   /**
-   * Demonstrates {@code ConcurrentHashMap.computeIfAbsent} recursive update and bin-monitor
-   * blocking traps on colliding keys.
+   * Demonstrates real-world {@code ConcurrentHashMap.computeIfAbsent} read-through cache traps on
+   * colliding hash bins (fallback route lookup throwing {@code IllegalStateException: Recursive
+   * update}, and a 15 ms control-plane RPC fetch blocking unrelated routes in the same bin).
    *
    * @throws Exception if worker threads are interrupted
    */
   public static void runComputeIfAbsentTrapsDemo() throws Exception {
-    System.out.println("\n=== JAVA 25 CONCURRENTHASHMAP.COMPUTEIFABSENT PRODUCTION TRAPS ===");
-    record CollidingKey(int id) {
+    System.out.println("\n=== JAVA 25 READ-THROUGH CACHE COMPUTEIFABSENT PRODUCTION TRAPS ===");
+    record CollidingRouteKey(String route) {
       @Override
       public int hashCode() {
-        return 0x12345678; // Force distinct keys into the exact same hash bin
+        return 0x12345678; // Distinct routes landing in the same hash bin
       }
     }
 
-    // 1. Recursive update inside computeIfAbsent throws IllegalStateException on colliding bin
-    ConcurrentHashMap<CollidingKey, Integer> routes = new ConcurrentHashMap<>(16);
+    // 1. Looking up a fallback default route inside computeIfAbsent throws on bin collision
+    ConcurrentHashMap<CollidingRouteKey, Integer> policyCache = new ConcurrentHashMap<>(16);
     try {
-      routes.computeIfAbsent(
-          new CollidingKey(10),
+      policyCache.computeIfAbsent(
+          new CollidingRouteKey("/v2/tenant-payments"),
           k -> {
-            // Populating fallback route that hashes to the same bin while holding reservation!
-            return routes.computeIfAbsent(new CollidingKey(20), k2 -> 100) + 1;
+            int baseRps =
+                policyCache.computeIfAbsent(new CollidingRouteKey("/v2/default-policy"), d -> 500);
+            return baseRps * 2;
           });
     } catch (IllegalStateException ex) {
       System.out.printf(
-          "[Trap 1: Recursive computeIfAbsent] Caught %s: \"%s\"%n",
+          "[Trap 1: Fallback Lookup in computeIfAbsent] Caught %s: \"%s\"%n",
           ex.getClass().getSimpleName(), ex.getMessage());
     }
 
-    // 2. Slow callback inside computeIfAbsent blocks sibling keys sharing the bin monitor
-
-    ConcurrentHashMap<CollidingKey, Long> authCache = new ConcurrentHashMap<>(64);
-    authCache.put(new CollidingKey(1), 42L); // Establish bin head node `f`
+    // 2. Blocking 15 ms control-plane RPC inside computeIfAbsent stalls unrelated routes in bin
+    ConcurrentHashMap<CollidingRouteKey, Integer> liveCache = new ConcurrentHashMap<>(64);
+    liveCache.put(new CollidingRouteKey("/v2/existing-tenant"), 1000);
 
     CyclicBarrier bar = new CyclicBarrier(2);
     long[] unrelatedPutLatencyUs = new long[1];
 
-    Thread slowLoader =
+    Thread controlPlaneFetcher =
         Thread.ofPlatform()
             .start(
                 () -> {
@@ -1053,38 +1061,37 @@ public final class JavaConcurrentMapForensics {
                     bar.await();
                   } catch (Exception ignored) {
                   }
-                  authCache.computeIfAbsent(
-                      new CollidingKey(2),
+                  liveCache.computeIfAbsent(
+                      new CollidingRouteKey("/v2/cold-tenant"),
                       k -> {
-                        // Simulate 15 ms remote JWKS / DB lookup inside computeIfAbsent!
+                        // Simulate 15 ms control-plane RPC on cache miss while holding bin lock!
                         try {
                           Thread.sleep(15);
                         } catch (InterruptedException ignored) {
                         }
-                        return 99L;
+                        return 2500;
                       });
                 });
 
-    Thread siblingWriter =
+    Thread unrelatedTenantUpdater =
         Thread.ofPlatform()
             .start(
                 () -> {
                   try {
                     bar.await();
-                    Thread.sleep(1); // Let slowLoader enter synchronized(f) on bin head
+                    Thread.sleep(1);
                   } catch (Exception ignored) {
                   }
                   long t0 = System.nanoTime();
-                  // Updating key #3 (unrelated key in same bin!) stalls waiting on synchronized(f)!
-                  authCache.put(new CollidingKey(3), 77L);
+                  liveCache.put(new CollidingRouteKey("/v2/unrelated-tenant"), 4000);
                   unrelatedPutLatencyUs[0] = (System.nanoTime() - t0) / 1000L;
                 });
 
-    slowLoader.join();
-    siblingWriter.join();
+    controlPlaneFetcher.join();
+    unrelatedTenantUpdater.join();
     System.out.printf(
-        "[Trap 2: Slow I/O in computeIfAbsent] Unrelated key put() stalled for %d us behind bin"
-            + " monitor!%n",
+        "[Trap 2: Control-Plane RPC in computeIfAbsent] Unrelated route put() stalled for %d us"
+            + " behind bin monitor!%n",
         unrelatedPutLatencyUs[0]);
   }
 
@@ -1095,10 +1102,10 @@ public final class JavaConcurrentMapForensics {
     long usedBefore = rt.totalMemory() - rt.freeMemory();
     long rssBefore = readProcessVmRssBytes();
 
-    ConcurrentHashMap<Long, SessionState> map =
+    ConcurrentHashMap<Long, ConnectionRateState> map =
         new ConcurrentHashMap<>((int) (numKeys / 0.75) + 16);
     for (int i = 0; i < numKeys; i++) {
-      map.put(Long.valueOf(makeSessionKey(i)), makeSessionValue(i));
+      map.put(Long.valueOf(makeConnectionKey(i)), makeConnectionValue(i));
     }
 
     System.gc();
@@ -1121,17 +1128,16 @@ public final class JavaConcurrentMapForensics {
     final int chunk = 65536;
     final int passes = Math.max(1, (opsPerThread + chunk - 1) / chunk);
 
-    if (workload.equals("s1_zipf") || workload.equals("s1_unif") || workload.equals("s1_viral")) {
+    if (workload.equals("w1_zipf") || workload.equals("w1_unif") || workload.equals("w1_hot")) {
       SkewMode skew =
-          workload.equals("s1_unif")
+          workload.equals("w1_unif")
               ? SkewMode.UNIFORM
-              : (workload.equals("s1_zipf") ? SkewMode.ZIPF_099 : SkewMode.VIRAL_25PCT);
-      int wp = workload.equals("s1_viral") ? 1 : 5;
-      ConcurrentHashMap<TenantPolicyKey, FeaturePolicyValue> chm =
+              : (workload.equals("w1_zipf") ? SkewMode.ZIPF_099 : SkewMode.HOT_ROUTE_25PCT);
+      int wp = workload.equals("w1_hot") ? 1 : 5;
+      ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> chm =
           new ConcurrentHashMap<>(numKeys * 2);
       populateAgedPolicyChm(chm, numKeys, true);
       PolicyThreadTrace[] base = buildPolicyTraces(16, chunk, numKeys, skew, wp);
-      // Full 3-round HotSpot C2 Tier-4 warmup before steady-state measurement
       for (int w = 0; w < 3; w++) {
         executeChmPolicyWorkload(chm, base);
       }
@@ -1153,17 +1159,17 @@ public final class JavaConcurrentMapForensics {
           workload, r.mOpsPerSec(), 16L * tr[0].keys.length, r.checksum());
       return;
     }
-    if (workload.equals("s2_churn")) {
-      ConcurrentHashMap<Long, SessionState> chm = new ConcurrentHashMap<>(numKeys * 2);
-      populateAgedSessionChm(chm, numKeys, true);
-      SessionThreadTrace[] base = buildSessionTraces(16, chunk, numKeys, SkewMode.UNIFORM);
+    if (workload.equals("w2_churn")) {
+      ConcurrentHashMap<Long, ConnectionRateState> chm = new ConcurrentHashMap<>(numKeys * 2);
+      populateAgedConnectionChm(chm, numKeys, true);
+      ConnectionThreadTrace[] base = buildConnectionTraces(16, chunk, numKeys, SkewMode.UNIFORM);
       for (int w = 0; w < 3; w++) {
-        executeChmSessionChurn(chm, base, false);
+        executeChmConnectionChurn(chm, base, false);
       }
 
-      SessionThreadTrace[] tr = new SessionThreadTrace[16];
+      ConnectionThreadTrace[] tr = new ConnectionThreadTrace[16];
       for (int t = 0; t < 16; t++) {
-        SessionThreadTrace full = new SessionThreadTrace(chunk * passes);
+        ConnectionThreadTrace full = new ConnectionThreadTrace(chunk * passes);
         for (int p = 0; p < passes; p++) {
           int off = p * chunk;
           System.arraycopy(base[t].rawKeys, 0, full.rawKeys, off, chunk);
@@ -1173,7 +1179,7 @@ public final class JavaConcurrentMapForensics {
         }
         tr[t] = full;
       }
-      RunResult r = executeChmSessionChurn(chm, tr, false);
+      RunResult r = executeChmConnectionChurn(chm, tr, false);
       System.out.printf(
           "PERF_SINGLE | java25_chm | %s | 16T=%.2f M/s | ops=%d | cs=0x%016x%n",
           workload, r.mOpsPerSec(), 16L * tr[0].rawKeys.length, r.checksum());
@@ -1189,7 +1195,7 @@ public final class JavaConcurrentMapForensics {
    */
   public static void main(String[] args) throws Exception {
     String mode = "all";
-    String workload = "s1_zipf";
+    String workload = "w1_zipf";
     String label = "java25_default_headers";
     int keys = 524288;
     int opsPerThread = 250000;
@@ -1212,15 +1218,15 @@ public final class JavaConcurrentMapForensics {
     }
 
     switch (mode) {
-      case "story1_scaling" -> runStory1Scaling(keys, opsPerThread, iters);
-      case "story2_churn" -> runStory2Churn(keys, opsPerThread, iters);
+      case "workflow1_route_cache" -> runWorkflow1RouteCache(keys, opsPerThread, iters);
+      case "workflow2_connection_churn" -> runWorkflow2ConnectionChurn(keys, opsPerThread, iters);
       case "resize_tail" -> runResizeTail();
       case "traps" -> runComputeIfAbsentTrapsDemo();
       case "mem_audit" -> runIsolatedHeapAudit(label, keys);
       case "perf_single" -> runPerfSingle(workload, keys, opsPerThread);
       case "all" -> {
-        runStory1Scaling(keys, opsPerThread, iters);
-        runStory2Churn(keys, opsPerThread, iters);
+        runWorkflow1RouteCache(keys, opsPerThread, iters);
+        runWorkflow2ConnectionChurn(keys, opsPerThread, iters);
         runResizeTail();
         runComputeIfAbsentTrapsDemo();
       }
