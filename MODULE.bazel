@@ -58,9 +58,11 @@ maven.install(
         "org.agrona:agrona:2.7.1",
         "org.hdrhistogram:HdrHistogram:2.2.2",
     ],
-    fetch_sources = True,
+    fail_if_repin_required = True,
+    lock_file = "//:maven_install.json",
     repositories = [
+        "https://maven-central.storage-download.googleapis.com/maven2",
         "https://repo1.maven.org/maven2",
     ],
 )
-use_repo(maven, "maven")
+use_repo(maven, "maven", "unpinned_maven")
