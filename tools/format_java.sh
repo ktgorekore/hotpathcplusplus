@@ -36,6 +36,8 @@ done
 
 if [[ -z "${TARGET_DIR}" ]]; then
   TARGET_DIR="${BUILD_WORKSPACE_DIRECTORY:-.}"
+elif [[ -n "${BUILD_WORKSPACE_DIRECTORY:-}" && "${TARGET_DIR}" != /* ]]; then
+  TARGET_DIR="${BUILD_WORKSPACE_DIRECTORY}/${TARGET_DIR}"
 fi
 
 mapfile -t JAVA_FILES < <(

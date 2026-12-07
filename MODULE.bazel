@@ -17,6 +17,7 @@ module(
     version = "0.1.0",
 )
 
+bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.28")
 bazel_dep(name = "rules_java", version = "9.9.0")
 bazel_dep(name = "rules_jvm_external", version = "6.7")
@@ -51,6 +52,11 @@ maven.install(
         "com.google.googlejavaformat:google-java-format:1.24.0",
         # Unboxed Primitive Collections (it.unimi.dsi.fastutil)
         "it.unimi.dsi:fastutil:8.5.19",
+        # Battle-Tested Ring Buffer & Latency Reference Libraries (Episode 18)
+        "com.lmax:disruptor:4.0.0",
+        "org.jctools:jctools-core:4.0.7",
+        "org.agrona:agrona:2.7.1",
+        "org.hdrhistogram:HdrHistogram:2.2.2",
     ],
     fetch_sources = True,
     repositories = [
