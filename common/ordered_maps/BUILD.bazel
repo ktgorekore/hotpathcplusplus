@@ -1,0 +1,53 @@
+# Copyright 2026 Hot Path C++ Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "ordered_maps",
+    hdrs = ["ordered_maps.h"],
+    linkopts = ["-lpthread"],
+    deps = [
+        "@abseil-cpp//absl/container:btree",
+        "@abseil-cpp//absl/container:flat_hash_map",
+        "@abseil-cpp//absl/container:flat_hash_set",
+    ],
+)
+
+cc_test(
+    name = "ordered_maps_test",
+    srcs = ["ordered_maps_test.cc"],
+    deps = [
+        ":ordered_maps",
+        "@abseil-cpp//absl/container:btree",
+        "@googletest//:gtest_main",
+    ],
+)
+
+alias(
+    name = "ordered_maps_benchmark",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:benchmark",
+)
+
+alias(
+    name = "challenge",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:challenge",
+)
+
+alias(
+    name = "live_iterator_invalidation_asan",
+    actual = "//episodes/high_performance/20_trees_and_ordered_maps:live_iterator_invalidation_asan",
+)
