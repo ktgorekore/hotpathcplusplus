@@ -56,6 +56,7 @@ All episode companion benchmarks, challenges, and hardware verification suites a
 | **Episode 15** | **C++ vs. Rust vs. Java Hash Maps — How Memory Layout Decides Everything** | [`episodes/high_performance/15_hash_maps_across_languages/`](episodes/high_performance/15_hash_maps_across_languages/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 16** | **Production C++ Hash Maps: Abseil vs. Folly F14 vs. Boost (And What Actually Breaks)** | [`episodes/high_performance/16_cpp_hash_maps_deep_dive/`](episodes/high_performance/16_cpp_hash_maps_deep_dive/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 17** | **Sequence Containers on Real Hardware: Arrays, Linked Lists & Ring Buffers (C++20, Rust 1.91 & Java 21)** | [`episodes/high_performance/17_sequence_containers_physics/`](episodes/high_performance/17_sequence_containers_physics/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
+| **Episode 18** | **Engineering a Lock-Free Ring Buffer in Modern Java 25 — From First Principles to Bare Metal (FFM Magic Mirror & C++20 IPC)** | [`episodes/high_performance/18_java_ring_buffer_from_first_principles/`](episodes/high_performance/18_java_ring_buffer_from_first_principles/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 | **Episode 19** | **Concurrent Hash Maps on 16 Cores: Abseil, oneTBB, Boost, Folly, RCU & Java 25 LTS** | [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/) | [![Watch on YouTube](https://img.shields.io/badge/Watch-YouTube_Video-red?logo=youtube)](https://youtube.com/@HotPathEng) |
 
 ### 🧠 Track 2: AI & Deep Learning Systems (`episodes/ai/`)
@@ -160,7 +161,7 @@ Located under [`common/concurrency/`](common/concurrency/), this header provides
 - **Operating System:** Linux (Kernel 5.4+ recommended for POSIX shm, `futex`, and MMU/PMU support)
 - **Compiler:** GCC 13+ or Clang 18+ with `-std=c++20` support
 - **Build System:** [Bazel 9](https://bazel.build/) (`9.3.3` via [`.bazelversion`](.bazelversion)) or [Bazelisk](https://github.com/bazelbuild/bazelisk)
-- **Java Toolchains:** Provisioned hermetically by Bazel (`remotejdk_21` by default for Episodes 13–17; `--config=java25` / `remotejdk_25` for Episode 19)
+- **Java Toolchains:** Provisioned hermetically by Bazel (`remotejdk_21` by default for Episodes 13–17; `--config=java25` / `remotejdk_25` for Episodes 18–19)
 - **Optional:** Rust `1.91+` (`rustc`) for Rust parity suites in Episodes 14, 15, and 17; Python 3 + PyTorch for Track 2 AI scripts
 
 ### 1. Clone the Repository
@@ -179,8 +180,10 @@ bazel build //...
 # Run all C++20 (GoogleTest) and Java (JUnit 5) unit tests across all episodes
 bazel test //...
 
-# Run Episode 19 Java 25 LTS JUnit 5 suite under hermetic OpenJDK 25
-bazel test --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_test
+# Run Episode 18 & 19 Java 25 LTS JUnit 5 suites under hermetic OpenJDK 25
+bazel test --config=java25 \
+  //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test \
+  //episodes/high_performance/19_concurrent_hash_maps:java_map_test
 
 # Run a single module test specifically
 bazel test //common/concurrency:seqlock_test
@@ -851,10 +854,10 @@ Located under [`common/sequence_containers/`](common/sequence_containers/) and [
 - **Story 1 — Memory Layout vs. Big-O (`SubscriptionRule` Alert Router & Dual-Queue `ActiveConnection`s):**
   - Scanning `16,384` `64B` `SubscriptionRule` records on a pre-aged heap drops `std::list` IPC from **`2.93`** (`std::vector`, `4.54–4.85 ms`, Rust `Vec` `4.37 ms`) to **`0.22`** (`84.1–84.4 ms`, **`17.3×–18.6×` slower**) via **`33.4×` more LLC misses** and **`191.6×` more `dTLB` page-walk misses**. Across `512` mid-table unsubscribes + `65` sweeps (`N = 8,192`), **Sparse-Set `vector + map` (`0.23–0.43 ms` C++, `0.56 ms` Rust, `0.89 ms` Java)** and order-preserving **Tombstone + `std::erase_if` (`0.55–0.77 ms` C++, `0.87 ms` Rust)** decisively outpace `std::list` even with an $O(1)$ `absl::flat_hash_map` iterator index (`2.05–2.19 ms`).
   - Conversely, when `16,384` OS-pinned `256B` `ActiveConnection` contexts move simultaneously across LRU and idle-timeout queues (`200,000` events), even an **`O(1)` indexed `std::vector<uint32_t>` shift (zero linear search)** stalls for **`362.9–464.2 ms`** (`499.8 ms` Java, `600.8 ms` Rust), whereas embedded intrusive links complete in **`1.29–1.46 ms`** in C++ (`boost::intrusive::list`, **`248×–360×` faster**), **`0.877 ms`** in Safe Rust (`u32` slab hooks, **`685×` faster**), and **`4.24 ms`** in Java 21 (Caffeine-style intrusive refs, **`118×` faster**).
-- **Story 2 — `std::deque` Cross-STL Behavior & Contiguous Ring Buffers (`100K` Idle Queues & `8M` FIFO Stream):**
-  - `100,000` empty `std::deque<OutboundMessage>` instances consume **`+68.61 MiB` `VmRSS`** on Linux `libstdc++` (`200,001` heap allocations) vs. **`+3.18 MiB`** (`21.6×` leaner) for growable `CompactRingDeque`, `0` per-queue allocations for Rust `VecDeque::new()`, and `+7.81 MiB` for Java's eager `ArrayDeque` `Object[17]` (`88B` under `4B` Compressed OOPs). Multiplexing `8,000,000` messages across `1,024` active sockets eliminates `1,000,000` chunk allocations, lifts C++ throughput **`+36%`–`+60%`**, and cuts LLC misses **`-81%` (`5.3×` fewer)**, with Rust `VecDeque` leading at **`37.16 ms` (`215.3 M msgs/s`)**.
+- **Story 2 — Linux `libstdc++` `std::deque` & Contiguous Ring Buffers (`100K` Idle Queues & `8M` FIFO Stream):**
+  - `100,000` empty `std::deque<OutboundMessage>` instances consume **`+68.61 MiB` `VmRSS`** on Linux `libstdc++` (`200,001` heap allocations) vs. **`+3.18 MiB`** (`21.6×` leaner) for growable `CompactRingDeque`, `0` per-queue allocations for Rust `VecDeque::new()`, and `+11.08 MiB` vs. `+2.67 MiB` (`+8.41 MiB` extra) for Java's eager `ArrayDeque` `Object[17]` (`88B` under `4B` Compressed OOPs). Multiplexing `8,000,000` messages across `1,024` active sockets eliminates `1,000,000` chunk allocations, lifts C++ throughput **`+36%`–`+60%`**, and cuts LLC misses **`-81%` (`5.3×` fewer)**, with Rust `VecDeque` leading at **`37.16 ms` (`215.3 M msgs/s`)**.
 - **Story 3 — `150,000`-Session Reconnect Wave & The 3-Language Resize Triangle:**
-  - Embedding `std::queue` inside a Rule-of-Zero `ClientSession` triggers **`1,948,591` heap allocations (`505.85 MiB`, `182.1 ms`)** on Linux `libstdc++` (`noexcept(false)` move), leaving **`900,001` allocations (`51.4 ms`)** even with `.reserve(150'000)`. Swapping in `CompactRingDeque` drops allocations **`-76.9%`** (`450,019`, `19.2 ms`, **`9.5×` faster**; **`9.86 ms` / `15.2 M/s`** with `folly::fbvector` + `IsRelocatable`). Direct pointer-indirection controls (`std::vector<std::unique_ptr<Session>>` at `26.8 ms`, Rust `Vec<Box<ClientSession>>` at `47.1 ms`) contrast directly with **OpenJDK 21 `ArrayList<ClientSession>` (`8.68–9.13 ms`, `16.4–17.3 M/s`)** via `4B` Compressed OOP `System.arraycopy` and TLAB bump allocation.
+  - Embedding `std::queue` (`std::deque`) inside a Rule-of-Zero `ClientSession` makes `std::is_nothrow_move_constructible_v` evaluate to **`false`** on Linux `libstdc++`—triggering **`1,948,591` heap allocations (`505.85 MiB`, `182.1 ms`)** on unreserved growth and still leaving **`900,001` allocations (`51.4 ms`)** even with `.reserve(150'000)`. Swapping in `CompactRingDeque` drops allocations **`-76.9%`** (`450,019`, `19.2 ms`, **`9.5×` faster**; **`9.86 ms` / `15.2 M/s`** with `folly::fbvector` + `IsRelocatable`). Direct pointer-indirection controls (`std::vector<std::unique_ptr<Session>>` at `26.8 ms`, Rust `Vec<Box<ClientSession>>` at `47.1 ms`) contrast directly with **OpenJDK 21 `ArrayList<ClientSession>` (`8.68–9.13 ms`, `16.4–17.3 M/s`)** via `4B` Compressed OOP `System.arraycopy` and TLAB bump allocation.
 
 ### Running Episode 17 C++20, Rust & Java 21 Tests & Benchmarks
 
@@ -875,18 +878,47 @@ bazel run -c opt //episodes/high_performance/17_sequence_containers_physics:java
 
 ---
 
+## 🔁 Episode 18: Engineering a Lock-Free Ring Buffer in Modern Java 25 — From First Principles to Bare Metal
+
+Located under [`common/java_ring_buffer/`](common/java_ring_buffer/) and [`episodes/high_performance/18_java_ring_buffer_from_first_principles/`](episodes/high_performance/18_java_ring_buffer_from_first_principles/), this progressive **Java 25 LTS (`--config=java25`, zero preview flags, zero `sun.misc.Unsafe`)** & **C++20** bare-metal suite builds a broadcast ring buffer step-by-step (`V0` $\rightarrow$ `V7`) inside `TelemetryIngestService`, benchmarks fairly against **LMAX Disruptor 4.0**, **Real Logic Agrona 2.7**, and **JCTools 4.0**, and culminates in a live zero-copy **Java 25 $\rightarrow$ C++20** Linux MMU Magic-Mirror IPC pipeline on pinned **AMD Ryzen 9 8945HX** CCD 0 cores:
+
+- **Progressive Java 25 Build & Aged-Heap Discovery (`1P -> 3C`):** `V0/V0b ArrayBlockingQueue` (`5.86–9.68 M/s`, `112.9K–124.9K` context switches) $\rightarrow$ `V1` (`8.94 M/s`, `0.24 IPC` false sharing) $\rightarrow$ `V2` (`17.31 M/s`, `128B` padding + bitmask + cached min consumer) $\rightarrow$ `V3` (`24.23 M/s`, `VarHandle.setRelease` eliminating x86 `lock add [rsp-0x40], 0`) $\rightarrow$ `V4` (**`233.29 M/s`** fresh TLAB, dropping **`-41.7%` to `136.10 M/s`** with **`177×` more `dTLB` misses** on an aged/scattered heap) $\rightarrow$ `V5` Off-Heap `MemorySegment` (**`181.59–190.46 M/s`**, `3.07 IPC`, immune to heap scatter).
+- **Pure Java 25 FFM Linux MMU Magic Mirror (`V6` — `0` JNI, `0` `Unsafe`) & Live Cross-Process IPC:** Sustains **`110.67–114.09 M/s`** (`64B`, `142 ns` `p50` / `237 ns` `p99`), **`67.72 GiB/s`** (`4 KiB`, silicon parity with C++20 at **`67.95 GiB/s`**), and **`97.25 GiB/s`** (`8 KiB`) inside CCD 0 L3—and streams `1M × 4 KiB` (`3.81 GiB`) over `/dev/shm` from a Java 25 producer to a separate **C++20 consumer process** at **`34.86 GiB/s`** (and `5M × 512B` simultaneously to C++20 + Java 25 sinks at **`18.30 GiB/s`**) with 100% matching 64-bit checksums.
+- **Balanced Trade-Offs:** C++20 wins tiny `64B` loops (`150.29–182.24 M/s`) and cold start by **`211×`** (`0.22 ms` vs. `46.39 ms`); one accidental `4 KiB` hot-path allocation spikes Java G1GC `p99.9` **`1,299×`** (`1.93 µs` $\rightarrow$ `2.51 ms`, reduced `38×` to `66.2 µs` by Generational ZGC); and mixing 3 FFM `Arena` scopes at one hot call site costs `~37%` (`184.62 M/s` monomorphic vs. `114.20–117.42 M/s` polymorphic).
+
+### Running Episode 18 Java 25 LTS & C++20 Tests, Benchmarks & Live IPC
+
+```bash
+# Run C++20 GoogleTest and Java 25 LTS JUnit 5 suites
+bazel test -c opt --config=java25 \
+  //common/java_ring_buffer:cpp_ring_parity_test \
+  //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test
+
+# Run C++20 Google Benchmark & bare-metal parity harness
+bazel run -c opt //episodes/high_performance/18_java_ring_buffer_from_first_principles:benchmark
+bazel run -c opt //episodes/high_performance/18_java_ring_buffer_from_first_principles:cpp_ring_parity -- --events=10000000 --batch=64
+
+# Run Java 25 LTS progression, JEP 519 Compact Object Headers & Generational ZGC
+bazel run -c opt --config=java25 //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics -- --mode=all --events=10000000
+bazel run -c opt --config=java25 //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics_compact_headers -- --mode=progression --events=10000000
+bazel run -c opt --config=java25 //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_forensics_zgc -- --mode=latency
+```
+
+---
+
 ## 📦 Episode 19: Concurrent Hash Maps on 16 Cores (`CloudEdgeGateway` — C++20 & Java 25 LTS)
 
-Located under [`common/concurrent_maps/`](common/concurrent_maps/) and [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/), this bare-metal 16-core benchmark, live concurrency trap suite, isolated `VmRSS` & `JEP 519` memory audit, unmultiplexed Linux `perf stat` PMU harness, and dual-compiler Zen 4 disassembly suite evaluates **five concurrent map architectures** across **C++20 (`std::shared_mutex`, `Sharded absl::flat_hash_map`, `oneTBB`, `Boost.Unordered`, `Meta Folly`, RCU & Shard-Per-Core)** and **OpenJDK 25 LTS (`ConcurrentHashMap`)** (Live Godbolt: [`https://godbolt.org/z/48Yq3h8vM`](https://godbolt.org/z/48Yq3h8vM)):
+Located under [`common/concurrent_maps/`](common/concurrent_maps/) and [`episodes/high_performance/19_concurrent_hash_maps/`](episodes/high_performance/19_concurrent_hash_maps/), this bare-metal 16-core benchmark, live concurrency trap suite, isolated `VmRSS` & `JEP 519` memory audit, unmultiplexed Linux `perf stat` PMU harness, and dual-compiler Zen 4 disassembly suite evaluates **four concurrent map workflows** inside `CloudEdgeGateway` across **C++20 (`std::shared_mutex`, `Sharded absl::flat_hash_map`, `oneTBB`, `Boost.Unordered`, `Meta Folly`, RCU & Shard-Per-Core)** and **OpenJDK 25 LTS (`ConcurrentHashMap`)** (Live Godbolt: [`https://godbolt.org/z/48Yq3h8vM`](https://godbolt.org/z/48Yq3h8vM)):
 
-- **Story 1 — Read-Heavy Tenant Feature Flags & Rate Policies (`95R/5W` & `99R/1W`, `524,288` Aged `64B` Entries):**
-  - On uniform random keys (`16T`), inline open-addressed **`boost::concurrent_flat_map`** leads at **`226.19 M/s`** (`folly::ConcurrentHashMapSIMD` `137.93 M/s`, `256-Shard absl::flat_hash_map` `116.56–137.77 M/s`, `tbb::concurrent_hash_map` `128.48 M/s`, Java 25 `111.28 M/s`).
-  - Under YCSB Scrambled Zipfian (`s = 0.99`) and a `25%` Viral Single-Key Surge, reader spinlocks (`tbb::const_accessor`, `boost::detail::foa::rw_spinlock`) invalidate shared cache lines across chiplets (`0.10–0.18 IPC`, `35.06–64.57 M/s`), while wait-free Hazard Pointers in **`folly::ConcurrentHashMapSIMD` (`363.74 M/s`, `1.23 IPC`)** and lock-free `tabAt` reads in **Java 25 `ConcurrentHashMap` (`358.43 M/s`)** keep hot nodes in MESI `Shared (S)`. On append-only interning (`95R/5I/0E`), **`tbb::concurrent_unordered_map`** leads at **`202.04 M/s`**—while `unsafe_erase` under concurrent `find()` triggers a live ThreadSanitizer data race (`live_unsafe_erase_tsan_repro`).
-- **Story 2 — Active Session Eviction Cache (`50R/25I/25E`), Memory, Resize Tail & API Traps:**
-  - Under high insert/erase churn (`524,288` `64B` sessions), inline **`boost::concurrent_flat_map` (`151.44 M/s` `8T` / `98.62 M/s` `16T`)**, **`256-Shard absl::flat_hash_map` (`107.73 M/s`, `577.38 µs` max resize)**, and **Java 25 `ConcurrentHashMap` (`123.06 M/s`, `8.67 µs` `p99.9` cooperative `helpTransfer`, `-12.3%` live heap with `-XX:+UseCompactObjectHeaders`)** outperform Hazard-Pointer node retirement (`folly_chm_simd` `19.17 M/s`). For `256B` `RichSessionProfile` values, **`boost::concurrent_node_map`** cuts RAM **`-70%`** (`76.2` vs. `251.3 MiB`) at `86.17 M/s`.
-  - Live reproducers verify `tbb::accessor` two-key deadlocks vs. `std::minmax` canonical ordering vs. `boost::concurrent_flat_map::visit` iterator-free closures (`live_concurrency_traps`), plus Java 25 `computeIfAbsent` recursive-update and bin-monitor stalls.
-- **Story 3 — Shared-Nothing Architectures vs. Wait-Free Shared Maps (`16T`):**
-  - Envoy-style **`RcuSnapshotDirectory`** reaches **`1,358.53 M/s`** viral reads (`1.75 ms` CoW write at `64K`, `46.85 ms` at `512K`); ScyllaDB/DragonflyDB-style **`ShardPerCoreSessionEngine`** achieves **`420.31 M/s`** key-affine (`-96%` `dTLB` misses) and **`194.61 M/s`** over a `16×16` SPSC mesh—yet caps on 1 owner core (`126.35 M/s`) under a `100%` 1-key hot-read burst where **`folly_chm_simd` (`1,230.45 M/s`)** and **Java 25 (`3,551.04 M/s`)** scale across all 16 cores.
+- **Workflow 1 — Sharing a Single-Threaded `RoutePolicyCache` (`524,288` Aged `64B` Entries):**
+  - `std::shared_mutex` turns a `21 ns` single-core Zipfian lookup (`48.12 M/s`) into `4.5 µs` of wasted CPU core time (**`3.56 M/s`** across 16 cores) via shared reader-counter writes, while `256`-shard `absl::flat_hash_map` delivers **`115.52 M/s`** uniform (`14 ns`, `0.54 ms` max resize) before trading off empty-table RAM and hot-tenant spikes (`21.76 M/s`). On uniform `95R/5W` reads, inline open-addressed **`boost::concurrent_flat_map`** leads at **`239.82 M/s`**.
+- **Workflow 2 — Per-Node `ConnectionRateTable` Churn (`50R/25I/25E`) & QUIC Connection Migration:**
+  - Under high insert/erase churn, inline **`boost::concurrent_flat_map` (`160.68 M/s` `8T` / `99.95 M/s` `16T`)**, **`256-Shard absl::flat_hash_map` (`109.09 M/s`, `0.54 ms` max resize)**, and **Java 25 `ConcurrentHashMap` (`99.42 M/s` uniform / `72.75 M/s` Zipf, `9.41 µs` `p99.9` cooperative `helpTransfer`)** outperform Hazard-Pointer node retirement (`folly_chm_simd` `19.75 M/s`). For `256B` `ExtendedStreamDiagnostics` values, **`boost::concurrent_node_map`** cuts RAM **`-70%`** (`76.2` vs. `251.3 MiB`) at `79.59 M/s`.
+  - Live reproducers (`live_concurrency_traps`) freeze 8 threads after **`981`** RFC 9000 QUIC migrations with unordered `tbb::accessor` pairs vs. **`22.90 ms`** with `std::minmax` ordering and **`32.96 ms`** with iterator-free `boost::concurrent_flat_map::visit` closures.
+- **Workflow 3 — Surviving Hot-Key Spikes & Safe Reclamation:**
+  - `live_unsafe_erase_tsan_repro` proves under ThreadSanitizer why unlinking without deferred reclamation races lock-free readers. Under a `25%` hot-route spike, **Java 25 `ConcurrentHashMap` (`328.93 M/s`, `-12.3%` live heap via `-XX:+UseCompactObjectHeaders`)** and **Meta Folly `ConcurrentHashMapSIMD` (`325.47 M/s`, `1.22 IPC`)** keep hot nodes in MESI `Shared (S)`, while Java's `computeIfAbsent` RPC bin-monitor trap stalls colliding puts for **`14,742 µs`**.
+- **Workflow 4 — Rethinking Data Ownership (`16T`):**
+  - Envoy-style **`RcuSnapshotDirectory`** reaches **`2,065.61 M/s`** viral reads (`1.30 ms` CoW publish at `64K`, `44.04 ms` at `512K`); Seastar-style **`ShardPerCoreConnectionEngine`** reaches **`436.22 M/s`** key-affine (`-95%` `dTLB` misses) and **`188.91 M/s`** over a `16×16` SPSC mesh—yet caps on 1 owner core (`126.14 M/s`) under a `100%` 1-key hot-read burst where **`folly_chm_simd` (`1,432.81 M/s`)** and **Java 25 (`3,339.75 M/s`)** scale across all 16 cores.
 
 ### Running Episode 19 C++20 & Java 25 LTS Tests, Benchmarks & Trap Reproducers
 
@@ -902,7 +934,7 @@ bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:benchmark -
 bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:live_concurrency_traps -- --mode=all
 bazel run -c opt --copt=-fsanitize=thread --linkopt=-fsanitize=thread --copt=-g \
   //episodes/high_performance/19_concurrent_hash_maps:live_unsafe_erase_tsan_repro
-bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=story1_scaling
+bazel run -c opt //episodes/high_performance/19_concurrent_hash_maps:challenge -- --mode=workflow1_route_cache
 
 # Run Java 25 LTS ConcurrentHashMap suite & JEP 519 Compact Object Headers audit
 bazel run -c opt --config=java25 //episodes/high_performance/19_concurrent_hash_maps:java_map_forensics -- --mode=all
