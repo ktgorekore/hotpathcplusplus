@@ -162,7 +162,7 @@ Located under [`common/concurrency/`](common/concurrency/), this header provides
 - **Operating System:** Linux (Kernel 5.4+ recommended for POSIX shm, `futex`, and MMU/PMU support)
 - **Compiler:** GCC 13+ or Clang 18+ with `-std=c++20` support
 - **Build System:** [Bazel 9](https://bazel.build/) (`9.3.3` via [`.bazelversion`](.bazelversion)) or [Bazelisk](https://github.com/bazelbuild/bazelisk)
-- **Java Toolchains:** Provisioned hermetically by Bazel (`remotejdk_21` by default for Episodes 13–17; `--config=java25` / `remotejdk_25` for Episodes 18–19)
+- **Java Toolchains:** Provisioned hermetically by Bazel (`remotejdk_21` by default for Episodes 13–17; `--config=java25` / `remotejdk_25` for Episodes 18–20)
 - **Optional:** Rust `1.91+` (`rustc`) for Rust parity suites in Episodes 14, 15, and 17; Python 3 + PyTorch for Track 2 AI scripts
 
 ### 1. Clone the Repository
@@ -181,10 +181,11 @@ bazel build //...
 # Run all C++20 (GoogleTest) and Java (JUnit 5) unit tests across all episodes
 bazel test //...
 
-# Run Episode 18 & 19 Java 25 LTS JUnit 5 suites under hermetic OpenJDK 25
+# Run Episode 18, 19 & 20 Java 25 LTS JUnit 5 suites under hermetic OpenJDK 25
 bazel test --config=java25 \
   //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test \
-  //episodes/high_performance/19_concurrent_hash_maps:java_map_test
+  //episodes/high_performance/19_concurrent_hash_maps:java_map_test \
+  //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_test
 
 # Run a single module test specifically
 bazel test //common/concurrency:seqlock_test
