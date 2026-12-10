@@ -36,6 +36,13 @@ ABSL_FLAG(std::string, mode, "std_map",
 namespace hotpath::episode20 {
 namespace {
 
+/**
+ * @brief Verifies that `std::map` preserves element pointer stability across
+ *        subsequent tree insertions and rotations.
+ *
+ * @return Zero if the pinned element retains its expected `job_id`, one
+ *         otherwise.
+ */
 int RunStdMapStability() {
   std::map<uint64_t, ScheduledEvent> events;
   constexpr uint64_t kPinnedTs = 0x100000ULL;
@@ -58,6 +65,12 @@ int RunStdMapStability() {
   return pinned->job_id == expected_job ? 0 : 1;
 }
 
+/**
+ * @brief Demonstrates `absl::btree_map` pointer invalidation when leaf splits
+ *        relocate or free existing nodes (triggers ASan heap-use-after-free).
+ *
+ * @return Zero if execution completes without sanitizer termination.
+ */
 int RunAbseilBtreeInvalidation() {
   absl::btree_map<uint64_t, ScheduledEvent> events;
   constexpr uint64_t kPinnedTs = 0x100000ULL;
@@ -85,6 +98,12 @@ int RunAbseilBtreeInvalidation() {
   return 0;
 }
 
+/**
+ * @brief Demonstrates `SoaFlatMap` pointer invalidation when contiguous vector
+ *        growth reallocates the value buffer (triggers ASan UAF).
+ *
+ * @return Zero if execution completes without sanitizer termination.
+ */
 int RunSoaFlatMapInvalidation() {
   SoaFlatMap<uint64_t, ScheduledEvent> events;
   constexpr uint64_t kPinnedTs = 0x100000ULL;
