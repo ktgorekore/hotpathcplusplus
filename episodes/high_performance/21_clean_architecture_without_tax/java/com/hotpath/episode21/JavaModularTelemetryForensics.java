@@ -106,6 +106,7 @@ public final class JavaModularTelemetryForensics {
   private static final int W3C_FIELDS_START_OFFSET = 56;
   private static final int MIN_WIRE_FRAME_CHARS = 64;
   private static final int WIRE_KV_PREFIX_CHARS = 2;
+  private static final int WIRE_SVC_PREFIX_CHARS = 4;
 
   private static final int HEX_ALPHA_VALUE_BASE = 10;
   private static final int BITS_PER_HEX_NIBBLE = 4;
@@ -359,6 +360,7 @@ public final class JavaModularTelemetryForensics {
     public final Map<String, RouteSloPolicy> routeSlosByString = new HashMap<>(16);
     public final Map<RouteSlice, RouteSloPolicy> routeSlosBySlice = new HashMap<>(16);
     public final Map<String, Integer> serviceWeights = new HashMap<>(8);
+    public final Map<RouteSlice, Integer> serviceWeightsBySlice = new HashMap<>(8);
     public final int[] regionRateBps = {10_000, 11_500, 12_500, 10_500};
 
     public TelemetryPolicyCatalog() {
@@ -372,6 +374,11 @@ public final class JavaModularTelemetryForensics {
     public void addRoute(String route, RouteSloPolicy policy) {
       routeSlosByString.put(route, policy);
       routeSlosBySlice.put(new RouteSlice(route), policy);
+    }
+
+    public void addServiceWeight(String serviceName, int weight) {
+      serviceWeights.put(serviceName, weight);
+      serviceWeightsBySlice.put(new RouteSlice(serviceName), weight);
     }
   }
 
@@ -418,10 +425,10 @@ public final class JavaModularTelemetryForensics {
     catalog.addRoute("/api/v2/accounts/refresh", new RouteSloPolicy(10_000, 10, false));
     catalog.addRoute("/api/v2/billing/rollup", new RouteSloPolicy(40_000, 20, false));
 
-    catalog.serviceWeights.put("checkout-edge-gateway-prod", 6);
-    catalog.serviceWeights.put("payments-settlement-engine", 8);
-    catalog.serviceWeights.put("catalog-inventory-service", 4);
-    catalog.serviceWeights.put("search-discovery-backend", 3);
+    catalog.addServiceWeight("checkout-edge-gateway-prod", 6);
+    catalog.addServiceWeight("payments-settlement-engine", 8);
+    catalog.addServiceWeight("catalog-inventory-service", 4);
+    catalog.addServiceWeight("search-discovery-backend", 3);
     return catalog;
   }
 
@@ -1692,21 +1699,36 @@ public final class JavaModularTelemetryForensics {
   /** Layer 2/3 Java 25 {@code sealed interface} policy-validated outcome. */
   public sealed interface ValidatedWireOutcome permits ValidatedWireSpan, WireParseFailure {}
 
-  /** Layer 1 parsed W3C wire span. */
+  /** Layer 1 parsed W3C wire span holding zero-copy index ranges into {@code backingLine}. */
   public record ParsedWireSpan(
       long traceIdLo,
       long tenantId,
       int durationUs,
       int requestBytes,
       int httpStatus,
+      int regionId,
       String backingLine,
-      int cleanRouteStart,
-      int cleanRouteEnd)
+      int serviceStart,
+      int serviceEnd,
+      int rawTargetStart,
+      int rawTargetEnd)
       implements RawParseOutcome {}
 
-  /** Layer 2/3 policy-validated wire span. */
+  /** Layer 2/3 tenant-authenticated ingress span ready for {@link ColumnarSpanChunk} packing. */
   public record ValidatedWireSpan(
-      long tenantId, int durationUs, int requestBytes, int tenantRateBps, boolean sloBreach)
+      long traceIdLo,
+      long tenantId,
+      int durationUs,
+      int requestBytes,
+      int httpStatus,
+      int regionId,
+      int tenantRateBps,
+      int serviceWeight,
+      String backingLine,
+      int serviceStart,
+      int serviceEnd,
+      int rawTargetStart,
+      int rawTargetEnd)
       implements ValidatedWireOutcome {}
 
   /** Structured rejection reason shared across parse and policy layers. */
@@ -1716,7 +1738,7 @@ public final class JavaModularTelemetryForensics {
   public static final class WireIngestAccumulator {
     public long acceptedLines;
     public long rejectedLines;
-    public long sloBreaches;
+    public long enterpriseLines;
     public long totalDurationUs;
     public long totalRequestBytes;
     public final long[] errorCounts = new long[WIRE_ERROR_CODE_COUNT];
@@ -1726,7 +1748,7 @@ public final class JavaModularTelemetryForensics {
   public record WireIngestSummary(
       long acceptedLines,
       long rejectedLines,
-      long sloBreaches,
+      long enterpriseLines,
       long totalDurationUs,
       long totalRequestBytes,
       long[] errorCounts) {
@@ -1737,7 +1759,7 @@ public final class JavaModularTelemetryForensics {
       }
       return acceptedLines == other.acceptedLines
           && rejectedLines == other.rejectedLines
-          && sloBreaches == other.sloBreaches
+          && enterpriseLines == other.enterpriseLines
           && totalDurationUs == other.totalDurationUs
           && totalRequestBytes == other.totalRequestBytes
           && Arrays.equals(errorCounts, other.errorCounts);
@@ -1749,6 +1771,9 @@ public final class JavaModularTelemetryForensics {
     }
   }
 
+  /** Combined output of the unified end-to-end API trace collector. */
+  public record EndToEndCollectorReport(WireIngestSummary wire, PipelineMetricsSnapshot pipeline) {}
+
   private static final class MutableParsedSpan {
     long parsedHex;
     long traceIdLo;
@@ -1756,9 +1781,12 @@ public final class JavaModularTelemetryForensics {
     int durationUs;
     int requestBytes;
     int httpStatus;
+    int regionId;
     String backingLine;
-    int cleanRouteStart;
-    int cleanRouteEnd;
+    int serviceStart;
+    int serviceEnd;
+    int rawTargetStart;
+    int rawTargetEnd;
   }
 
   private static int decodeHexNibble(char c) {
@@ -1857,7 +1885,7 @@ public final class JavaModularTelemetryForensics {
       return ERR_INVALID_DURATION_FIELD;
     }
     long dur = parsePositiveUint(line, pos + WIRE_KV_PREFIX_CHARS, bar3);
-    if (dur <= 0L || dur > defaults.maxWireDurationUs()) {
+    if (dur < 0L || dur > defaults.maxWireDurationUs()) {
       return ERR_INVALID_DURATION_FIELD;
     }
     pos = bar3 + 1;
@@ -1872,18 +1900,37 @@ public final class JavaModularTelemetryForensics {
     }
     pos = bar4 + 1;
 
+    int bar5 = line.indexOf('|', pos);
+    if (bar5 < 0 || !line.startsWith("r=", pos)) {
+      return ERR_INVALID_BYTES_OR_TARGET;
+    }
+    long region = parsePositiveUint(line, pos + WIRE_KV_PREFIX_CHARS, bar5);
+    if (region < 0L || region >= REGION_COUNT) {
+      return ERR_INVALID_BYTES_OR_TARGET;
+    }
+    pos = bar5 + 1;
+
+    int bar6 = line.indexOf('|', pos);
+    int svcStart = pos + WIRE_SVC_PREFIX_CHARS;
+    if (bar6 < 0 || !line.startsWith("svc=", pos) || svcStart >= bar6) {
+      return ERR_INVALID_BYTES_OR_TARGET;
+    }
+    pos = bar6 + 1;
+
     if (pos >= len || line.charAt(pos) != '/') {
       return ERR_INVALID_BYTES_OR_TARGET;
     }
-    int qPos = line.indexOf('?', pos);
     out.traceIdLo = traceLo;
     out.tenantId = tenant;
     out.durationUs = (int) dur;
     out.requestBytes = (int) reqBytes;
     out.httpStatus = (int) status;
+    out.regionId = (int) region;
     out.backingLine = line;
-    out.cleanRouteStart = pos;
-    out.cleanRouteEnd = qPos >= 0 ? qPos : len;
+    out.serviceStart = svcStart;
+    out.serviceEnd = bar6;
+    out.rawTargetStart = pos;
+    out.rawTargetEnd = len;
     return ERR_OK;
   }
 
@@ -1934,9 +1981,12 @@ public final class JavaModularTelemetryForensics {
           scratch.durationUs,
           scratch.requestBytes,
           scratch.httpStatus,
+          scratch.regionId,
           scratch.backingLine,
-          scratch.cleanRouteStart,
-          scratch.cleanRouteEnd);
+          scratch.serviceStart,
+          scratch.serviceEnd,
+          scratch.rawTargetStart,
+          scratch.rawTargetEnd);
     }
 
     @Override
@@ -2004,12 +2054,23 @@ public final class JavaModularTelemetryForensics {
       if (tenant == null || !tenant.active()) {
         return null;
       }
-      lookupSlice.resetString(p.backingLine(), p.cleanRouteStart(), p.cleanRouteEnd());
-      RouteSloPolicy slo = catalog.routeSlosBySlice.get(lookupSlice);
-      int sloUs = slo != null ? slo.sloThresholdUs() : catalog.defaults.fallbackSloThresholdUs();
-      boolean breach = p.durationUs() > sloUs || p.httpStatus() >= HTTP_SERVER_ERROR_STATUS;
+      lookupSlice.resetString(p.backingLine(), p.serviceStart(), p.serviceEnd());
+      Integer svcW = catalog.serviceWeightsBySlice.get(lookupSlice);
+      int serviceWeight = svcW != null ? svcW : 0;
       return new ValidatedWireSpan(
-          p.tenantId(), p.durationUs(), p.requestBytes(), tenant.rateMultiplierBps(), breach);
+          p.traceIdLo(),
+          p.tenantId(),
+          p.durationUs(),
+          p.requestBytes(),
+          p.httpStatus(),
+          p.regionId(),
+          tenant.rateMultiplierBps(),
+          serviceWeight,
+          p.backingLine(),
+          p.serviceStart(),
+          p.serviceEnd(),
+          p.rawTargetStart(),
+          p.rawTargetEnd());
     }
 
     @Override
@@ -2046,12 +2107,11 @@ public final class JavaModularTelemetryForensics {
 
     @Override
     public void ingestBatch(WireFrameSlice slice, WireIngestAccumulator acc) {
-      RouteSlice routeSlice = THREAD_SLICE.get();
+      RouteSlice svcSlice = THREAD_SLICE.get();
       MutableParsedSpan scratch = BaseSpanWireParser.THREAD_SCRATCH.get();
       String[] lines = slice.lines();
       int end = slice.offset() + slice.length();
       int maxFrameBytes = catalog.defaults.maxWireFrameBytes();
-      int fallbackSloUs = catalog.defaults.fallbackSloThresholdUs();
 
       for (int i = slice.offset(); i < end; i++) {
         String frame = lines[i];
@@ -2072,14 +2132,17 @@ public final class JavaModularTelemetryForensics {
           acc.errorCounts[ERR_SUSPENDED_TENANT]++;
           continue;
         }
-        routeSlice.resetString(scratch.backingLine, scratch.cleanRouteStart, scratch.cleanRouteEnd);
-        RouteSloPolicy slo = catalog.routeSlosBySlice.get(routeSlice);
-        int sloUs = slo != null ? slo.sloThresholdUs() : fallbackSloUs;
+        svcSlice.resetString(scratch.backingLine, scratch.serviceStart, scratch.serviceEnd);
+        Integer svcW = catalog.serviceWeightsBySlice.get(svcSlice);
+        if (svcW != null && svcW < 0) {
+          acc.rejectedLines++;
+          continue;
+        }
         acc.acceptedLines++;
         acc.totalDurationUs += scratch.durationUs;
         acc.totalRequestBytes += scratch.requestBytes;
-        if (scratch.durationUs > sloUs || scratch.httpStatus >= HTTP_SERVER_ERROR_STATUS) {
-          acc.sloBreaches++;
+        if (tenant.rateMultiplierBps() > BASIS_POINTS_SCALE) {
+          acc.enterpriseLines++;
         }
       }
     }
@@ -2141,7 +2204,7 @@ public final class JavaModularTelemetryForensics {
       WireFrameSlice slice, WireIngressController[] controllers) {
     long accepted = 0;
     long rejected = 0;
-    long breaches = 0;
+    long enterprise = 0;
     long dur = 0;
     long bytes = 0;
     long[] errs = new long[WIRE_ERROR_CODE_COUNT];
@@ -2154,22 +2217,22 @@ public final class JavaModularTelemetryForensics {
         accepted++;
         dur += s.durationUs();
         bytes += s.requestBytes();
-        if (s.sloBreach()) {
-          breaches++;
+        if (s.tenantRateBps() > BASIS_POINTS_SCALE) {
+          enterprise++;
         }
       } catch (WireParseException ex) {
         rejected++;
         errs[ex.errorCode()]++;
       }
     }
-    return new WireIngestSummary(accepted, rejected, breaches, dur, bytes, errs);
+    return new WireIngestSummary(accepted, rejected, enterprise, dur, bytes, errs);
   }
 
   public static WireIngestSummary ingestWireStacklessSlice(
       WireFrameSlice slice, WireIngressController[] controllers) {
     long accepted = 0;
     long rejected = 0;
-    long breaches = 0;
+    long enterprise = 0;
     long dur = 0;
     long bytes = 0;
     long[] errs = new long[WIRE_ERROR_CODE_COUNT];
@@ -2182,22 +2245,22 @@ public final class JavaModularTelemetryForensics {
         accepted++;
         dur += s.durationUs();
         bytes += s.requestBytes();
-        if (s.sloBreach()) {
-          breaches++;
+        if (s.tenantRateBps() > BASIS_POINTS_SCALE) {
+          enterprise++;
         }
       } catch (StacklessWireParseException ex) {
         rejected++;
         errs[ex.errorCode()]++;
       }
     }
-    return new WireIngestSummary(accepted, rejected, breaches, dur, bytes, errs);
+    return new WireIngestSummary(accepted, rejected, enterprise, dur, bytes, errs);
   }
 
   public static WireIngestSummary ingestWireSealedSlice(
       WireFrameSlice slice, WireIngressController[] controllers) {
     long accepted = 0;
     long rejected = 0;
-    long breaches = 0;
+    long enterprise = 0;
     long dur = 0;
     long bytes = 0;
     long[] errs = new long[WIRE_ERROR_CODE_COUNT];
@@ -2210,8 +2273,8 @@ public final class JavaModularTelemetryForensics {
           accepted++;
           dur += s.durationUs();
           bytes += s.requestBytes();
-          if (s.sloBreach()) {
-            breaches++;
+          if (s.tenantRateBps() > BASIS_POINTS_SCALE) {
+            enterprise++;
           }
         }
         case WireParseFailure f -> {
@@ -2220,7 +2283,7 @@ public final class JavaModularTelemetryForensics {
         }
       }
     }
-    return new WireIngestSummary(accepted, rejected, breaches, dur, bytes, errs);
+    return new WireIngestSummary(accepted, rejected, enterprise, dur, bytes, errs);
   }
 
   public static WireIngestSummary ingestWireBatchSlice(
@@ -2240,7 +2303,7 @@ public final class JavaModularTelemetryForensics {
     return new WireIngestSummary(
         acc.acceptedLines,
         acc.rejectedLines,
-        acc.sloBreaches,
+        acc.enterpriseLines,
         acc.totalDurationUs,
         acc.totalRequestBytes,
         acc.errorCounts);
@@ -2249,7 +2312,7 @@ public final class JavaModularTelemetryForensics {
   public static WireIngestSummary mergeWireSummaries(WireIngestSummary[] parts) {
     long accepted = 0;
     long rejected = 0;
-    long breaches = 0;
+    long enterprise = 0;
     long dur = 0;
     long bytes = 0;
     long[] errs = new long[WIRE_ERROR_CODE_COUNT];
@@ -2259,14 +2322,14 @@ public final class JavaModularTelemetryForensics {
       }
       accepted += p.acceptedLines();
       rejected += p.rejectedLines();
-      breaches += p.sloBreaches();
+      enterprise += p.enterpriseLines();
       dur += p.totalDurationUs();
       bytes += p.totalRequestBytes();
       for (int i = 0; i < WIRE_ERROR_CODE_COUNT; i++) {
         errs[i] += p.errorCounts()[i];
       }
     }
-    return new WireIngestSummary(accepted, rejected, breaches, dur, bytes, errs);
+    return new WireIngestSummary(accepted, rejected, enterprise, dur, bytes, errs);
   }
 
   private static String formatHex64(long val) {
@@ -2309,6 +2372,8 @@ public final class JavaModularTelemetryForensics {
           MIN_SPAN_REQUEST_BYTES
               + (int)
                   Long.remainderUnsigned(r1 >>> WIRE_BYTES_PRNG_SHIFT, WIRE_REQUEST_BYTES_RANGE);
+      int regionId = (int) ((r1 >>> REGION_PRNG_SHIFT) & REGION_INDEX_MASK);
+      String service = SERVICE_NAMES[(int) ((r2 >>> SERVICE_PRNG_SHIFT) & SERVICE_DICTIONARY_MASK)];
       String target = HTTP_TARGETS[selectSkewedTargetIndex(r1)];
 
       long slot =
@@ -2333,6 +2398,10 @@ public final class JavaModularTelemetryForensics {
                     + durUs
                     + "|b="
                     + bytes
+                    + "|r="
+                    + regionId
+                    + "|svc="
+                    + service
                     + "|"
                     + target;
           }
@@ -2349,6 +2418,10 @@ public final class JavaModularTelemetryForensics {
                       + durUs
                       + "|b="
                       + bytes
+                      + "|r="
+                      + regionId
+                      + "|svc="
+                      + service
                       + "|"
                       + target;
           case 2 ->
@@ -2364,6 +2437,10 @@ public final class JavaModularTelemetryForensics {
                       + HTTP_STATUS_OK
                       + "|d=-45|b="
                       + bytes
+                      + "|r="
+                      + regionId
+                      + "|svc="
+                      + service
                       + "|"
                       + target;
           default ->
@@ -2381,6 +2458,10 @@ public final class JavaModularTelemetryForensics {
                       + durUs
                       + "|b="
                       + bytes
+                      + "|r="
+                      + regionId
+                      + "|svc="
+                      + service
                       + "|"
                       + target;
         }
@@ -2399,6 +2480,10 @@ public final class JavaModularTelemetryForensics {
                 + durUs
                 + "|b="
                 + bytes
+                + "|r="
+                + regionId
+                + "|svc="
+                + service
                 + "|"
                 + target;
       }
@@ -2409,6 +2494,165 @@ public final class JavaModularTelemetryForensics {
   /** Convenience overload delegating to {@link #buildAgedWireLineDataset(WireDatasetOptions)}. */
   public static String[] buildAgedWireLineDataset(int count, int errorBps, long seed) {
     return buildAgedWireLineDataset(new WireDatasetOptions(count, errorBps, seed));
+  }
+
+  /** Serializes one {@link RawTelemetrySpan} into a W3C {@code traceparent} UTF-8 wire frame. */
+  public static String serializeSpanToW3cWireFrame(RawTelemetrySpan span) {
+    String traceHi = formatHex64(span.timestampNs() | NON_ZERO_TRACE_HI_TAG);
+    String traceLo = formatHex64(span.traceIdLo() != 0L ? span.traceIdLo() : NON_ZERO_TRACE_LO_TAG);
+    String spanHex = formatHex64((span.traceIdLo() ^ span.tenantId()) | NON_ZERO_SPAN_ID_TAG);
+    return W3C_VERSION_PREFIX
+        + traceHi
+        + traceLo
+        + "-"
+        + spanHex
+        + "-01|t="
+        + span.tenantId()
+        + "|s="
+        + span.httpStatus()
+        + "|d="
+        + span.durationUs()
+        + "|b="
+        + span.requestBytes()
+        + "|r="
+        + (span.regionId() & REGION_INDEX_MASK)
+        + "|svc="
+        + span.serviceName()
+        + "|"
+        + span.httpTarget();
+  }
+
+  private static byte resolveChunkServiceSlot(
+      ColumnarSpanChunk chunk, int[] dictUsedRef, String backing, int start, int end) {
+    int used = dictUsedRef[0];
+    int len = end - start;
+    for (int d = 0; d < used; d++) {
+      String entry = chunk.serviceDictionary[d];
+      if (entry.length() == len && backing.regionMatches(start, entry, 0, len)) {
+        return (byte) d;
+      }
+    }
+    if (used < SERVICE_DICTIONARY_SIZE) {
+      int slot = used;
+      chunk.serviceDictionary[slot] = backing.substring(start, end);
+      dictUsedRef[0] = used + 1;
+      return (byte) slot;
+    }
+    return 0;
+  }
+
+  /**
+   * Executes the complete unified API trace collector end to end: validates raw W3C wire frames
+   * through the 3-layer {@link WireIngressController} using Java 25 {@code sealed} outcomes, packs
+   * accepted spans into {@code 1,024}-span {@link ColumnarSpanChunk}s, and executes all 4 decoupled
+   * {@link BatchSpanStage} plugins into {@link PipelineMetricsSnapshot}.
+   */
+  public static EndToEndCollectorReport executeEndToEndWireCollector(
+      WireFrameSlice wireFrames,
+      WireIngressController ingressController,
+      List<BatchSpanStage> pipelineStages) {
+    long accepted = 0;
+    long rejected = 0;
+    long enterprise = 0;
+    long totalDur = 0;
+    long totalBytes = 0;
+    long[] errCounts = new long[WIRE_ERROR_CODE_COUNT];
+
+    ColumnarSpanChunk chunk = new ColumnarSpanChunk();
+    byte[] scratchArena = new byte[SPAN_BATCH_SIZE * SCRATCH_ARENA_BYTES_PER_ROW];
+    int arenaCursor = 0;
+    int[] dictUsed = {0};
+    chunk.httpTargetOffsets[0] = 0;
+    ColumnarSpanChunk[] singleChunkHolder = {chunk};
+    ChunkSlice singleChunkSlice = new ChunkSlice(singleChunkHolder, 0, 1);
+
+    long pipeAccepted = 0;
+    long pipeRedacted = 0;
+    long pipeBreaches = 0;
+    long pipeCritBytes = 0;
+    long pipeUnits = 0;
+    long[] pipeHist = new long[HISTOGRAM_BUCKETS];
+
+    String[] lines = wireFrames.lines();
+    int end = wireFrames.offset() + wireFrames.length();
+    for (int i = wireFrames.offset(); i < end; i++) {
+      switch (ingressController.handleSealed(lines[i])) {
+        case WireParseFailure f -> {
+          rejected++;
+          errCounts[f.errorCode()]++;
+        }
+        case ValidatedWireSpan valid -> {
+          accepted++;
+          totalDur += valid.durationUs();
+          totalBytes += valid.requestBytes();
+          if (valid.tenantRateBps() > BASIS_POINTS_SCALE) {
+            enterprise++;
+          }
+
+          int targetLen = valid.rawTargetEnd() - valid.rawTargetStart();
+          if (arenaCursor + targetLen > scratchArena.length) {
+            scratchArena =
+                Arrays.copyOf(
+                    scratchArena, Math.max(scratchArena.length * 2, arenaCursor + targetLen));
+          }
+          String backing = valid.backingLine();
+          for (int k = 0; k < targetLen; k++) {
+            scratchArena[arenaCursor + k] = (byte) backing.charAt(valid.rawTargetStart() + k);
+          }
+          int idx = chunk.count;
+          chunk.timestampNs[idx] = 0L;
+          chunk.tenantId[idx] = valid.tenantId();
+          chunk.traceIdLo[idx] = valid.traceIdLo();
+          chunk.durationUs[idx] = valid.durationUs();
+          chunk.requestBytes[idx] = valid.requestBytes();
+          chunk.httpStatus[idx] = (short) valid.httpStatus();
+          chunk.regionId[idx] = (short) valid.regionId();
+          arenaCursor += targetLen;
+          chunk.httpTargetOffsets[idx + 1] = arenaCursor;
+          chunk.serviceDictId[idx] =
+              resolveChunkServiceSlot(
+                  chunk, dictUsed, backing, valid.serviceStart(), valid.serviceEnd());
+          chunk.count = idx + 1;
+
+          if (chunk.count == SPAN_BATCH_SIZE) {
+            chunk.httpTargetArena = scratchArena;
+            PipelineMetricsSnapshot part =
+                executeColumnarBatchSlice(singleChunkSlice, pipelineStages);
+            pipeAccepted += part.acceptedSpans();
+            pipeRedacted += part.redactedRoutes();
+            pipeBreaches += part.sloBreaches();
+            pipeCritBytes += part.criticalRequestBytes();
+            pipeUnits += part.totalBillableUnits();
+            for (int b = 0; b < HISTOGRAM_BUCKETS; b++) {
+              pipeHist[b] += part.histogram()[b];
+            }
+            chunk.count = 0;
+            arenaCursor = 0;
+            chunk.httpTargetOffsets[0] = 0;
+            Arrays.fill(chunk.serviceDictionary, null);
+            dictUsed[0] = 0;
+          }
+        }
+      }
+    }
+
+    if (chunk.count > 0) {
+      chunk.httpTargetArena = scratchArena;
+      PipelineMetricsSnapshot part = executeColumnarBatchSlice(singleChunkSlice, pipelineStages);
+      pipeAccepted += part.acceptedSpans();
+      pipeRedacted += part.redactedRoutes();
+      pipeBreaches += part.sloBreaches();
+      pipeCritBytes += part.criticalRequestBytes();
+      pipeUnits += part.totalBillableUnits();
+      for (int b = 0; b < HISTOGRAM_BUCKETS; b++) {
+        pipeHist[b] += part.histogram()[b];
+      }
+    }
+
+    return new EndToEndCollectorReport(
+        new WireIngestSummary(accepted, rejected, enterprise, totalDur, totalBytes, errCounts),
+        new PipelineMetricsSnapshot(
+            pipeAccepted, pipeRedacted, pipeBreaches, pipeCritBytes, pipeUnits, pipeHist));
   }
 
   // ===========================================================================

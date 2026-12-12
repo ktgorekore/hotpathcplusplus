@@ -93,7 +93,7 @@ TEST(ModularTelemetryTest, DomainRuleFunctionsHonorSemanticStructsAndDefaults) {
   const auto custom_ctrl = MakeProductionWireIngressController(custom_catalog);
   const std::string oversized_line(
       "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-      "|t=7|s=200|d=900|b=512|/api/v2/unlisted/endpoint/exceeding/ninety_six");
+      "|t=7|s=200|d=900|b=512|r=0|svc=custom-edge-svc|/api/v2/unlisted/long");
   const auto wire_res = custom_ctrl->HandleExpected(oversized_line);
   EXPECT_FALSE(wire_res.has_value());
   EXPECT_EQ(wire_res.error(), WireParseError::kEmptyOrOversizedFrame);
@@ -201,10 +201,44 @@ TEST(ModularTelemetryTest, ParallelThreeLayerW3CWireIngressMatchesAcrossRates) {
     EXPECT_EQ(s_exc, s_batch) << "Mismatch at error_bps=" << bps;
     EXPECT_EQ(s_exc.accepted_lines, s_status.accepted_lines);
     EXPECT_EQ(s_exc.rejected_lines, s_status.rejected_lines);
-    EXPECT_EQ(s_exc.slo_breaches, s_status.slo_breaches);
+    EXPECT_EQ(s_exc.enterprise_lines, s_status.enterprise_lines);
     EXPECT_EQ(s_exc.total_duration_us, s_status.total_duration_us);
     EXPECT_EQ(s_exc.total_request_bytes, s_status.total_request_bytes);
   }
+}
+
+TEST(ModularTelemetryTest,
+     EndToEndWireToColumnarCollectorMatchesRowPipelineBitForBit) {
+  const TelemetryPolicyCatalog catalog = BuildProductionPolicyCatalog();
+  const auto spans = BuildAgedSpanDataset(65536, kDefaultSpanDatasetSeed);
+  const auto expected_snap =
+      ExecuteValueSpanPipeline(spans, MakeValueSpanPipeline(catalog));
+
+  std::vector<std::string> wire_frames;
+  wire_frames.reserve(spans.size() + 4);
+  wire_frames.emplace_back("");  // Empty frame rejected at Layer 3.
+  wire_frames.emplace_back(
+      "00-zzzz2f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      "|t=1|s=200|d=900|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay");
+  for (const RawTelemetrySpan& span : spans) {
+    wire_frames.push_back(SerializeSpanToW3cWireFrame(span));
+  }
+  wire_frames.emplace_back(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      "|t=1|s=999|d=900|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay");
+  wire_frames.emplace_back(
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+      "|t=1|s=200|d=-5|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay");
+
+  const auto controller = MakeProductionWireIngressController(catalog);
+  const auto batch_stages = MakeBatchSpanPipeline(catalog);
+  const EndToEndCollectorReport report =
+      ExecuteEndToEndWireCollector(wire_frames, *controller, batch_stages);
+
+  EXPECT_EQ(report.wire.accepted_lines + report.wire.rejected_lines,
+            wire_frames.size());
+  EXPECT_GE(report.wire.rejected_lines, 4u);
+  EXPECT_EQ(report.pipeline, expected_snap);
 }
 
 }  // namespace

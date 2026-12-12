@@ -935,6 +935,10 @@ enum class WireParseError : uint8_t {
 
 /**
  * @brief Parsed wire span produced by Layer 1 (`ISpanWireParser`).
+ *
+ * Carries zero-copy `std::string_view` slices directly into the raw W3C wire
+ * frame (`service_name` and unredacted `raw_http_target`), keeping wire syntax
+ * decoding cleanly decoupled from Stage 1 PII query-string redaction.
  */
 struct ParsedWireSpan {
   uint64_t trace_id_lo = 0;
@@ -942,18 +946,26 @@ struct ParsedWireSpan {
   uint32_t duration_us = 0;
   uint32_t request_bytes = 0;
   uint16_t http_status = kHttpStatusOk;
-  std::string_view sanitized_route;
+  uint16_t region_id = 0;
+  std::string_view service_name;
+  std::string_view raw_http_target;
 };
 
 /**
- * @brief Policy-validated span returned by Layer 2 & Layer 3.
+ * @brief Tenant-authenticated ingress span returned by Layer 2 & Layer 3,
+ *        ready to pack directly into a `1,024`-span `ColumnarSpanChunk`.
  */
 struct ValidatedWireSpan {
+  uint64_t trace_id_lo = 0;
   uint64_t tenant_id = 0;
   uint32_t duration_us = 0;
   uint32_t request_bytes = 0;
+  uint16_t http_status = kHttpStatusOk;
+  uint16_t region_id = 0;
   uint32_t tenant_rate_bps = kBasisPointsScale;
-  bool slo_breach = false;
+  uint32_t service_weight = 0;
+  std::string_view service_name;
+  std::string_view raw_http_target;
 };
 
 /**
@@ -1035,7 +1047,7 @@ class Expected {
 struct WireIngestSummary {
   uint64_t accepted_lines = 0;
   uint64_t rejected_lines = 0;
-  uint64_t slo_breaches = 0;
+  uint64_t enterprise_lines = 0;
   uint64_t total_duration_us = 0;
   uint64_t total_request_bytes = 0;
   std::array<uint64_t, kWireErrorCodeCount> error_counts{};
@@ -1049,13 +1061,22 @@ struct WireIngestSummary {
   void MergeFrom(const WireIngestSummary& other) noexcept {
     accepted_lines += other.accepted_lines;
     rejected_lines += other.rejected_lines;
-    slo_breaches += other.slo_breaches;
+    enterprise_lines += other.enterprise_lines;
     total_duration_us += other.total_duration_us;
     total_request_bytes += other.total_request_bytes;
     for (size_t i = 0; i < error_counts.size(); ++i) {
       error_counts[i] += other.error_counts[i];
     }
   }
+};
+
+/**
+ * @brief Combined output of the unified end-to-end API trace collector
+ *        (`3-Layer W3C Front Door -> ColumnarSpanChunk -> 4 Batch Stages`).
+ */
+struct EndToEndCollectorReport {
+  WireIngestSummary wire;
+  PipelineMetricsSnapshot pipeline;
 };
 
 /**
@@ -1306,6 +1327,31 @@ inline std::vector<std::string> BuildAgedWireLineDataset(
  */
 uint64_t ComputeWireDatasetLiveBytes(
     std::span<const std::string> lines) noexcept;
+
+/**
+ * @brief Serializes a `RawTelemetrySpan` into a W3C `traceparent` wire frame
+ *        (`00-<trace>-<span>-01|t=...|s=...|d=...|b=...|r=...|svc=...|/url`).
+ * @param span Raw telemetry span record.
+ * @return Serialized W3C UTF-8 wire line.
+ */
+std::string SerializeSpanToW3cWireFrame(const RawTelemetrySpan& span);
+
+/**
+ * @brief Runs the complete unified trace collector end to end: validates raw
+ *        W3C wire frames through the 3-layer explicit-error Front Door, packs
+ *        accepted spans into `1,024`-span `ColumnarSpanChunk`s, and executes
+ *        all 4 decoupled `IBatchSpanStage` plugins into
+ * `PipelineMetricsSnapshot`.
+ * @param wire_frames Raw untrusted W3C wire frames.
+ * @param ingress_controller 3-layer Clean Architecture front-door controller.
+ * @param pipeline_stages 4-stage `IBatchSpanStage` enrichment & billing
+ * plugins.
+ * @return `EndToEndCollectorReport` combining `wire` and `pipeline` rollups.
+ */
+EndToEndCollectorReport ExecuteEndToEndWireCollector(
+    std::span<const std::string> wire_frames,
+    const IWireIngressController& ingress_controller,
+    const std::vector<std::unique_ptr<IBatchSpanStage>>& pipeline_stages);
 
 }  // namespace hotpath::episode21
 

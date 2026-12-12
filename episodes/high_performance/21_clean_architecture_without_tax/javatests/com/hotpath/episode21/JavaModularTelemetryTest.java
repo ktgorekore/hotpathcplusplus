@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.hotpath.episode21.JavaModularTelemetryForensics.BillingWorkInput;
 import com.hotpath.episode21.JavaModularTelemetryForensics.ChunkSlice;
 import com.hotpath.episode21.JavaModularTelemetryForensics.ColumnarSpanChunk;
+import com.hotpath.episode21.JavaModularTelemetryForensics.EndToEndCollectorReport;
 import com.hotpath.episode21.JavaModularTelemetryForensics.PipelineMetricsSnapshot;
 import com.hotpath.episode21.JavaModularTelemetryForensics.RawTelemetrySpan;
 import com.hotpath.episode21.JavaModularTelemetryForensics.RouteSloEvaluation;
@@ -63,11 +64,11 @@ public class JavaModularTelemetryTest {
             42,
             JavaModularTelemetryForensics.BASIS_POINTS_SCALE,
             JavaModularTelemetryForensics.MAX_CLAMP_REQUEST_BYTES,
-            96,
+            108,
             JavaModularTelemetryForensics.MAX_VALID_SPAN_DURATION_US);
     TelemetryPolicyCatalog customCatalog = new TelemetryPolicyCatalog(customDefaults);
     customCatalog.tenants.put(7L, new TenantPolicy(true, TenantTier.STANDARD, 2, 12_000));
-    customCatalog.serviceWeights.put("custom-edge-svc", 5);
+    customCatalog.addServiceWeight("custom-edge-svc", 5);
 
     assertThat(
             JavaModularTelemetryForensics.evaluateTenantPolicy(
@@ -96,7 +97,8 @@ public class JavaModularTelemetryTest {
         JavaModularTelemetryForensics.makePolymorphicIngressControllers(customCatalog);
     String oversized =
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-            + "|t=7|s=200|d=900|b=512|/api/v2/unlisted/endpoint/exceeding/ninety_six";
+            + "|t=7|s=200|d=900|b=512|r=1|svc=custom-edge-svc"
+            + "|/api/v2/unlisted/endpoint/exceeding/one_hundred_and_eight";
     ValidatedWireOutcome outcome = customControllers[0].handleSealed(oversized);
     assertThat(outcome)
         .isEqualTo(
@@ -187,5 +189,43 @@ public class JavaModularTelemetryTest {
       assertThat(sSealed).isEqualTo(sFull);
       assertThat(sBatch).isEqualTo(sFull);
     }
+  }
+
+  @Test
+  void endToEndWireToColumnarCollectorMatchesRowPipelineBitForBit() {
+    TelemetryPolicyCatalog catalog = JavaModularTelemetryForensics.buildProductionPolicyCatalog();
+    RawTelemetrySpan[] spans =
+        JavaModularTelemetryForensics.buildAgedSpanDataset(
+            PARITY_SPAN_COUNT, JavaModularTelemetryForensics.DEFAULT_SPAN_DATASET_SEED);
+    String[] wireFrames = new String[spans.length + 4];
+    wireFrames[0] = "";
+    wireFrames[1] =
+        "00-zzzz2f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            + "|t=1|s=200|d=900|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay";
+    for (int i = 0; i < spans.length; i++) {
+      wireFrames[i + 2] = JavaModularTelemetryForensics.serializeSpanToW3cWireFrame(spans[i]);
+    }
+    wireFrames[spans.length + 2] =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            + "|t=1|s=999|d=900|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay";
+    wireFrames[spans.length + 3] =
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            + "|t=1|s=200|d=-5|b=512|r=0|svc=checkout-edge-gateway-prod|/api/v2/pay";
+
+    WireIngressController[] controllers =
+        JavaModularTelemetryForensics.makePolymorphicIngressControllers(catalog);
+    EndToEndCollectorReport report =
+        JavaModularTelemetryForensics.executeEndToEndWireCollector(
+            WireFrameSlice.ofAll(wireFrames),
+            controllers[0],
+            JavaModularTelemetryForensics.makeBatchSpanPipeline(catalog));
+
+    PipelineMetricsSnapshot expected =
+        JavaModularTelemetryForensics.executeViewSpanSlice(
+            SpanSlice.ofAll(spans), JavaModularTelemetryForensics.makeViewSpanPipeline(catalog));
+
+    assertThat(report.wire().acceptedLines() + report.wire().rejectedLines())
+        .isEqualTo(PARITY_SPAN_COUNT + 4L);
+    assertThat(report.pipeline()).isEqualTo(expected);
   }
 }

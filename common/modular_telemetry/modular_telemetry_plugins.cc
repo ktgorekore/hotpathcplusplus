@@ -527,8 +527,7 @@ inline Expected<ParsedWireSpan, WireParseError> ParseWireSpanLine(
   const std::optional<std::string_view> s_dur = next_token("d=");
   const std::optional<uint64_t> dur_us =
       s_dur.has_value() ? ParsePositiveUint64(*s_dur) : std::nullopt;
-  if (!dur_us.has_value() || *dur_us == 0ULL ||
-      *dur_us > defaults.max_wire_duration_us) {
+  if (!dur_us.has_value() || *dur_us > defaults.max_wire_duration_us) {
     return Expected<ParsedWireSpan, WireParseError>::Unexpected(
         WireParseError::kInvalidDurationField);
   }
@@ -541,24 +540,38 @@ inline Expected<ParsedWireSpan, WireParseError> ParseWireSpanLine(
         WireParseError::kInvalidBytesOrTarget);
   }
 
+  const std::optional<std::string_view> s_region = next_token("r=");
+  const std::optional<uint64_t> region_id =
+      s_region.has_value() ? ParsePositiveUint64(*s_region) : std::nullopt;
+  if (!region_id.has_value() || *region_id >= kRegionCount) {
+    return Expected<ParsedWireSpan, WireParseError>::Unexpected(
+        WireParseError::kInvalidBytesOrTarget);
+  }
+
+  const std::optional<std::string_view> s_service = next_token("svc=");
+  if (!s_service.has_value()) {
+    return Expected<ParsedWireSpan, WireParseError>::Unexpected(
+        WireParseError::kInvalidBytesOrTarget);
+  }
+
   const std::string_view target = line.substr(pos);
   if (target.empty() || target[0] != '/') {
     return Expected<ParsedWireSpan, WireParseError>::Unexpected(
         WireParseError::kInvalidBytesOrTarget);
   }
-  const size_t qpos = target.find('?');
   return ParsedWireSpan{
       .trace_id_lo = *trace_lo,
       .tenant_id = *tenant_id,
       .duration_us = static_cast<uint32_t>(*dur_us),
       .request_bytes = static_cast<uint32_t>(*req_bytes),
       .http_status = static_cast<uint16_t>(*status),
-      .sanitized_route =
-          (qpos == std::string_view::npos) ? target : target.substr(0, qpos),
+      .region_id = static_cast<uint16_t>(*region_id),
+      .service_name = *s_service,
+      .raw_http_target = target,
   };
 }
 
-inline Expected<ValidatedWireSpan, WireParseError> AuthorizeAndClassifyWireSpan(
+inline Expected<ValidatedWireSpan, WireParseError> AuthorizeWireSpan(
     const TelemetryPolicyCatalog& catalog,
     const ParsedWireSpan& parsed) noexcept {
   const auto t_it = catalog.tenants.find(parsed.tenant_id);
@@ -566,18 +579,20 @@ inline Expected<ValidatedWireSpan, WireParseError> AuthorizeAndClassifyWireSpan(
     return Expected<ValidatedWireSpan, WireParseError>::Unexpected(
         WireParseError::kSuspendedTenant);
   }
-  uint32_t slo_threshold_us = catalog.defaults.fallback_slo_threshold_us;
-  const auto r_it = catalog.route_slos.find(parsed.sanitized_route);
-  if (r_it != catalog.route_slos.end()) {
-    slo_threshold_us = r_it->second.slo_threshold_us;
-  }
+  const auto s_it = catalog.service_weights.find(parsed.service_name);
+  const uint32_t service_weight =
+      (s_it != catalog.service_weights.end()) ? s_it->second : 0u;
   return ValidatedWireSpan{
+      .trace_id_lo = parsed.trace_id_lo,
       .tenant_id = parsed.tenant_id,
       .duration_us = parsed.duration_us,
       .request_bytes = parsed.request_bytes,
+      .http_status = parsed.http_status,
+      .region_id = parsed.region_id,
       .tenant_rate_bps = t_it->second.rate_multiplier_bps,
-      .slo_breach = (parsed.duration_us > slo_threshold_us ||
-                     parsed.http_status >= kHttpServerErrorStatus),
+      .service_weight = service_weight,
+      .service_name = parsed.service_name,
+      .raw_http_target = parsed.raw_http_target,
   };
 }
 
@@ -627,7 +642,7 @@ class ProductionWireIngestUseCase final : public IWireIngestUseCase {
 
   ValidatedWireSpan IngestOrThrow(std::string_view line) const override {
     const ParsedWireSpan parsed = parser_->ParseOrThrow(line);
-    const auto valid = AuthorizeAndClassifyWireSpan(catalog_, parsed);
+    const auto valid = AuthorizeWireSpan(catalog_, parsed);
     if (!valid.has_value()) {
       throw WireParseException(valid.error());
     }
@@ -640,7 +655,7 @@ class ProductionWireIngestUseCase final : public IWireIngestUseCase {
     if (!parsed.ok()) {
       return parsed.status();
     }
-    const auto valid = AuthorizeAndClassifyWireSpan(catalog_, *parsed);
+    const auto valid = AuthorizeWireSpan(catalog_, *parsed);
     if (!valid.has_value()) {
       return ToAbseilWireError(valid.error());
     }
@@ -654,7 +669,7 @@ class ProductionWireIngestUseCase final : public IWireIngestUseCase {
       return Expected<ValidatedWireSpan, WireParseError>::Unexpected(
           parsed.error());
     }
-    return AuthorizeAndClassifyWireSpan(catalog_, parsed.value());
+    return AuthorizeWireSpan(catalog_, parsed.value());
   }
 
   void IngestBatch(std::span<const std::string> lines,
@@ -673,8 +688,8 @@ class ProductionWireIngestUseCase final : public IWireIngestUseCase {
         ++summary.accepted_lines;
         summary.total_duration_us += v.duration_us;
         summary.total_request_bytes += v.request_bytes;
-        if (v.slo_breach) {
-          ++summary.slo_breaches;
+        if (v.tenant_rate_bps > kBasisPointsScale) {
+          ++summary.enterprise_lines;
         }
       } else {
         ++summary.rejected_lines;

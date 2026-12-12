@@ -812,8 +812,8 @@ WireIngestSummary IngestWireWithExceptions(
       ++summary.accepted_lines;
       summary.total_duration_us += span.duration_us;
       summary.total_request_bytes += span.request_bytes;
-      if (span.slo_breach) {
-        ++summary.slo_breaches;
+      if (span.tenant_rate_bps > kBasisPointsScale) {
+        ++summary.enterprise_lines;
       }
     } catch (const WireParseException& ex) {
       ++summary.rejected_lines;
@@ -834,8 +834,8 @@ WireIngestSummary IngestWireWithStatusOr(
       ++summary.accepted_lines;
       summary.total_duration_us += res->duration_us;
       summary.total_request_bytes += res->request_bytes;
-      if (res->slo_breach) {
-        ++summary.slo_breaches;
+      if (res->tenant_rate_bps > kBasisPointsScale) {
+        ++summary.enterprise_lines;
       }
     } else {
       ++summary.rejected_lines;
@@ -854,8 +854,8 @@ WireIngestSummary IngestWireWithExpected(
       ++summary.accepted_lines;
       summary.total_duration_us += res.value().duration_us;
       summary.total_request_bytes += res.value().request_bytes;
-      if (res.value().slo_breach) {
-        ++summary.slo_breaches;
+      if (res.value().tenant_rate_bps > kBasisPointsScale) {
+        ++summary.enterprise_lines;
       }
     } else {
       ++summary.rejected_lines;
@@ -1027,6 +1027,10 @@ std::vector<std::string> BuildAgedWireLineDataset(
     const uint32_t bytes = static_cast<uint32_t>(
         kMinSpanRequestBytes +
         ((r1 >> kWireBytesPrngShift) % kWireRequestBytesRange));
+    const uint16_t region_id =
+        static_cast<uint16_t>((r1 >> kRegionPrngShift) & kRegionIndexMask);
+    const std::string_view service =
+        kServiceNames[(r2 >> kServicePrngShift) & kServiceDictionaryMask];
     const std::string_view target = kHttpTargets[SelectSkewedTargetIndex(r1)];
 
     const std::string_view hi_sv(trace_hi.data(), trace_hi.size());
@@ -1043,32 +1047,33 @@ std::vector<std::string> BuildAgedWireLineDataset(
           line = absl::StrCat(
               "00-", hi_sv, std::string_view(trace_lo.data(), trace_lo.size()),
               "-", span_sv, "-01|t=", tenant, "|s=", status, "|d=", dur_us,
-              "|b=", bytes, "|", target);
+              "|b=", bytes, "|r=", region_id, "|svc=", service, "|", target);
           break;
         case 1:
           line = absl::StrCat(
               "00-", hi_sv, std::string_view(trace_lo.data(), trace_lo.size()),
               "-", span_sv, "-01|t=", tenant, "|s=999|d=", dur_us, "|b=", bytes,
-              "|", target);
+              "|r=", region_id, "|svc=", service, "|", target);
           break;
         case 2:
           line = absl::StrCat(
               "00-", hi_sv, std::string_view(trace_lo.data(), trace_lo.size()),
               "-", span_sv, "-01|t=", tenant, "|s=", status, "|d=-45|b=", bytes,
-              "|", target);
+              "|r=", region_id, "|svc=", service, "|", target);
           break;
         default:
           line = absl::StrCat(
               "00-", hi_sv, std::string_view(trace_lo.data(), trace_lo.size()),
               "-", span_sv, "-01|t=", kSuspendedTenantModulus, "|s=", status,
-              "|d=", dur_us, "|b=", bytes, "|", target);
+              "|d=", dur_us, "|b=", bytes, "|r=", region_id, "|svc=", service,
+              "|", target);
           break;
       }
     } else {
-      line = absl::StrCat("00-", hi_sv,
-                          std::string_view(trace_lo.data(), trace_lo.size()),
-                          "-", span_sv, "-01|t=", tenant, "|s=", status,
-                          "|d=", dur_us, "|b=", bytes, "|", target);
+      line = absl::StrCat(
+          "00-", hi_sv, std::string_view(trace_lo.data(), trace_lo.size()), "-",
+          span_sv, "-01|t=", tenant, "|s=", status, "|d=", dur_us, "|b=", bytes,
+          "|r=", region_id, "|svc=", service, "|", target);
     }
     lines.push_back(std::move(line));
   }
@@ -1084,6 +1089,138 @@ uint64_t ComputeWireDatasetLiveBytes(
     }
   }
   return total;
+}
+
+std::string SerializeSpanToW3cWireFrame(const RawTelemetrySpan& span) {
+  std::array<char, kW3cHex64BufferChars> trace_hi{};
+  std::array<char, kW3cHex64BufferChars> trace_lo{};
+  std::array<char, kW3cHex64BufferChars> span_hex{};
+  FormatHex64((span.timestamp_ns | kNonZeroTraceHiTag), trace_hi);
+  FormatHex64(
+      (span.trace_id_lo != 0ULL ? span.trace_id_lo : kNonZeroTraceLoTag),
+      trace_lo);
+  FormatHex64(((span.trace_id_lo ^ span.tenant_id) | kNonZeroSpanIdTag),
+              span_hex);
+  return absl::StrCat("00-", std::string_view(trace_hi.data(), trace_hi.size()),
+                      std::string_view(trace_lo.data(), trace_lo.size()), "-",
+                      std::string_view(span_hex.data(), span_hex.size()),
+                      "-01|t=", span.tenant_id, "|s=", span.http_status,
+                      "|d=", span.duration_us, "|b=", span.request_bytes,
+                      "|r=", (span.region_id & kRegionIndexMask),
+                      "|svc=", span.service_name, "|", span.http_target);
+}
+
+namespace {
+
+inline void ResetColumnarChunkForIngest(ColumnarSpanChunk& chunk,
+                                        size_t& dict_used) {
+  chunk.count = 0;
+  chunk.http_target_arena.clear();
+  chunk.http_target_offsets[0] = 0;
+  for (std::string& entry : chunk.service_dictionary) {
+    entry.clear();
+  }
+  dict_used = 0;
+}
+
+inline uint8_t ResolveChunkServiceSlot(ColumnarSpanChunk& chunk,
+                                       size_t& dict_used,
+                                       std::string_view service_name) {
+  for (size_t d = 0; d < dict_used; ++d) {
+    if (chunk.service_dictionary[d] == service_name) {
+      return static_cast<uint8_t>(d);
+    }
+  }
+  if (dict_used < kServiceDictionarySize) {
+    const uint8_t slot = static_cast<uint8_t>(dict_used++);
+    chunk.service_dictionary[slot].assign(service_name.data(),
+                                          service_name.size());
+    return slot;
+  }
+  return 0;
+}
+
+inline void FlushColumnarChunkToPipeline(
+    const ColumnarSpanChunk& chunk, SpanBatch& batch,
+    const std::vector<std::unique_ptr<IBatchSpanStage>>& stages,
+    PipelineMetricsSnapshot& out) {
+  if (chunk.count == 0) {
+    return;
+  }
+  batch.columnar = &chunk;
+  for (uint16_t i = 0; i < static_cast<uint16_t>(chunk.count); ++i) {
+    batch.sel[i] = i;
+  }
+  batch.size = chunk.count;
+  for (const auto& stage : stages) {
+    stage->ProcessBatch(batch);
+    if (batch.size == 0) {
+      return;
+    }
+  }
+  for (size_t s = 0; s < batch.size; ++s) {
+    out.RecordSpan(CompletedSpanMetrics{
+        .flags = batch.flags[s],
+        .request_bytes = batch.request_bytes[s],
+        .billable_units = batch.billable_units[s],
+        .latency_bucket = batch.latency_bucket[s],
+    });
+  }
+}
+
+}  // namespace
+
+EndToEndCollectorReport ExecuteEndToEndWireCollector(
+    std::span<const std::string> wire_frames,
+    const IWireIngressController& ingress_controller,
+    const std::vector<std::unique_ptr<IBatchSpanStage>>& pipeline_stages) {
+  EndToEndCollectorReport report{};
+  ColumnarSpanChunk chunk;
+  chunk.http_target_arena.reserve(kSpanBatchSize *
+                                  kEstimatedTargetArenaBytesPerRow);
+  SpanBatch batch;
+  size_t dict_used = 0;
+  ResetColumnarChunkForIngest(chunk, dict_used);
+
+  for (const std::string& frame : wire_frames) {
+    const auto res = ingress_controller.HandleExpected(frame);
+    if (!res.has_value()) {
+      ++report.wire.rejected_lines;
+      ++report.wire.error_counts[static_cast<size_t>(res.error())];
+      continue;
+    }
+    const ValidatedWireSpan& valid = res.value();
+    ++report.wire.accepted_lines;
+    report.wire.total_duration_us += valid.duration_us;
+    report.wire.total_request_bytes += valid.request_bytes;
+    if (valid.tenant_rate_bps > kBasisPointsScale) {
+      ++report.wire.enterprise_lines;
+    }
+
+    const size_t idx = chunk.count;
+    chunk.timestamp_ns[idx] = 0ULL;
+    chunk.tenant_id[idx] = valid.tenant_id;
+    chunk.trace_id_lo[idx] = valid.trace_id_lo;
+    chunk.duration_us[idx] = valid.duration_us;
+    chunk.request_bytes[idx] = valid.request_bytes;
+    chunk.http_status[idx] = valid.http_status;
+    chunk.region_id[idx] = valid.region_id;
+    chunk.http_target_arena.append(valid.raw_http_target.data(),
+                                   valid.raw_http_target.size());
+    chunk.http_target_offsets[idx + 1] =
+        static_cast<uint32_t>(chunk.http_target_arena.size());
+    chunk.service_dict_id[idx] =
+        ResolveChunkServiceSlot(chunk, dict_used, valid.service_name);
+    chunk.count = idx + 1;
+
+    if (chunk.count == kSpanBatchSize) {
+      FlushColumnarChunkToPipeline(chunk, batch, pipeline_stages,
+                                   report.pipeline);
+      ResetColumnarChunkForIngest(chunk, dict_used);
+    }
+  }
+  FlushColumnarChunkToPipeline(chunk, batch, pipeline_stages, report.pipeline);
+  return report;
 }
 
 }  // namespace hotpath::episode21

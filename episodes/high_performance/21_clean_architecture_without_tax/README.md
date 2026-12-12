@@ -14,31 +14,31 @@
   limitations under the License.
 -->
 
-# Episode 21: Modular Software Without the Performance Tax (`TelemetryIngestGateway` — C++20 & Java 25 LTS)
+# Episode 21: Clean Architecture Without the Tax (`TelemetryIngestGateway` — C++20 & Java 25 LTS)
 
-> **Official Companion Code, 16-Core Multi-GB Benchmarks, Dual-Compiler Archive Disassembly & Linux `perf stat` Suite for [Hot Path Engineering (`@HotPathEng`)](https://youtube.com/@HotPathEng) Episode 21.**  
+> **Official Companion Code, Unified End-to-End Wire-to-Columnar Collector, 16-Core Multi-GB Benchmarks, Dual-Compiler Archive Disassembly & Linux `perf stat` Suite for [Hot Path Engineering (`@HotPathEng`)](https://youtube.com/@HotPathEng) Episode 21.**  
 > **Live Compiler Explorer (Godbolt):** [`https://godbolt.org/z/aPd9znWfK`](https://godbolt.org/z/aPd9znWfK) ([`assembly/godbolt_comparison.s`](./assembly/godbolt_comparison.s))  
 > **Full Bare-Metal Telemetry Report:** [`BENCHMARK_REPORT.md`](./BENCHMARK_REPORT.md)
 
-Anchored inside one cohesive production telemetry gateway (**`TelemetryIngestGateway`** — processing **`8,388,608` OpenTelemetry-style spans across `512` concurrent tasks** and **`4,194,304` serialized W3C `traceparent` wire frames across `1,024` tasks** on **16 physical AMD Zen 4 cores**), Episode 21 tests whether clean module boundaries, separate compilation units, and unit-testable plugin interfaces force a performance tax—or whether **how data and errors cross those boundaries** determines throughput, `p99` tail latency, and multi-gigabyte RAM footprint across **C++20 (`GCC 13.3` & `Clang 18.1`)** and **OpenJDK 25 LTS (`Default` vs. `JEP 519` Compact Object Headers)**:
+Anchored inside one cohesive production telemetry collector (**`TelemetryIngestGateway`** — processing **`4,194,304` serialized W3C `traceparent` wire frames across `1,024` tasks** and **`8,388,608` OpenTelemetry-style spans across `512` concurrent tasks** on **16 physical AMD Zen 4 cores**, connected end-to-end via `ExecuteEndToEndWireCollector` / `executeEndToEndWireCollector`), Episode 21 demonstrates how clean module boundaries, separate compilation units, and unit-testable plugin interfaces achieve top multi-core performance across **C++20 (`GCC 13.3` & `Clang 18.1`)** and **OpenJDK 25 LTS (`Default` vs. `JEP 519` Compact Object Headers)**:
 
-1. **Investigation 1 — Borrowed Views vs. Value DTOs vs. Fused Monolith (`8,388,608` Spans, `16` Physical Cores):**
-   - **Version 1 (`Modular4Stage_ValueDto`):** Four separately compiled plugin stages (`Sanitize -> TenantPolicy -> RouteSlo -> RegionalBilling`) passing owning DTOs allocate **`928.0 MB/wave` in C++20** (`114.2 M/s`, task `p99 5.07 ms`) and **`2.97–3.26 GB/wave` in Java 25** (`52.6 M/s` `JEP 519`, task `p99 10.16 ms`).
-   - **False Fix (`FusedMonolith_OwnedDto`):** Tearing down all four interfaces into one zero-virtual-call loop reaches `251.4 M/s` in C++ (still requesting `256.0 MB/wave` recycled in `tcache`) and `162.1 M/s` (`p99 7.20 ms`, `416.1 MB/wave`) in Java 25—at the cost of losing independent module tests.
-   - **Clean Boundary Fix (`Modular4Stage_BorrowedView`):** Restoring all **four separately compiled virtual/interface plugins** while passing non-owning borrowed views (`std::string_view` / `RouteSlice`) drops requested transient RAM to **`0 MB/wave` in C++20 (`240.4 M/s`, `2.10x` over V1, `p99 3.93 ms` — matching the zero-virtual-call monolith within `4%`)** and **`16.2 MB/wave` in Java 25 `JEP 519` (`223.6 M/s`, `4.25x` over V1, `p99 1.48 ms` — beating the Java Fused Monolith by `+38%`)**.
-2. **Investigation 2 — Row Batches vs. Columnar `1,024`-Span Chunks (`OTel-Arrow` / `DuckDB` Pattern):**
-   - Simply batching interface calls over `1.76 GB` of scattered row structs (`Modular4Stage_RowBatch1024`) actually **slows down** relative to `BorrowedView` (`197.1 M/s` C++, `150.3 M/s` Java) because four batch loops re-fetch cold DRAM lines four times instead of keeping one span hot in registers.
-   - Packing `1,024`-span batches into **columnar chunks (`ColumnarSpanChunk`)** keeps all four clean batch plugin interfaces while shrinking live resident memory from **`1.76 GB -> 0.72 GB` in C++20 (`-1.04 GB`)** and **`1.86 GB -> 0.73 GB` in Java 25 (`-1.13 GB`)**, cutting single-core `dTLB-load-misses` **`2.5x–2.7x`** (`~302k` vs. `~757k–828k`/pass) and propelling 16-core C++20 throughput to **`475.0 M/s` (`4.16x` over V1, `+89%` faster than the Fused Monolith, `p99 0.70 ms`)** and Java 25 to **`212.9–217.7 M/s` (`0 ms` GC pauses across `75M` spans)**.
-3. **Investigation 3 — 3-Layer W3C `traceparent` Wire Ingress Error Boundaries (`4,194,304` Frames = `~724 MB` Wire Text):**
-   - On clean internal traffic (`0.00%–0.01%` rejections), C++ `try/catch` (`76.7–77.4 M/s`) and `Expected<T, E>` (`78.5 M/s`) perform identically (`Zero-Cost Itanium ABI` happy path), while at **`5.00%` untrusted edge rejections (`209,716` bad frames/wave)**, C++ `try/catch` drops to `64.8 M/s` (retiring **`+5.70 Billion` extra stack-unwinding instructions/wave** vs. `Expected<T, E>` at **`80.5 M/s`** and `1,024-Batch` at **`80.7 M/s`**).
-   - In Java 25 `JEP 519` at `5.00%` rejections, `Throwable.fillInStackTrace()` allocates **`+137 MB/wave` of stack-trace snapshots** (`44.5 M/s`) compared to Java 25 **`sealed interface` pattern-matching `switch` (`52.6 M/s`, `+18%`)** and **`1,024`-Frame Batch Collectors (`50.8 M/s`, only `7.9 MB/wave` requested RAM)**.
+1. **Pattern 1 — Borrowed Views vs. Value DTOs vs. Fused Monolith (`8,388,608` Spans, `16` Physical Cores):**
+   - **Version 1 (`Modular4Stage_ValueDto`):** Four separately compiled plugin stages (`Sanitize -> TenantPolicy -> RouteSlo -> RegionalBilling`) passing owning DTOs allocate **`928.0 MB/wave` in C++20** (`105.8 M/s`, task `p99 6.13 ms`) and **`2.97–3.26 GB/wave` in Java 25** (`51.5 M/s` `JEP 519`, task `p99 10.50 ms`).
+   - **Detour (`FusedMonolith_OwnedDto`):** Merging all four interfaces into one zero-virtual-call loop reaches `237.4 M/s` in C++ (still requesting `256.0 MB/wave` recycled in `tcache`) and `159.4 M/s` (`p99 4.94 ms`, `416.1 MB/wave`) in Java 25—sacrificing independent module tests.
+   - **Clean Boundary Fix (`Modular4Stage_BorrowedView`):** Keeping all **four separately compiled virtual/interface plugins** while passing non-owning borrowed views (`std::string_view` / `RouteSlice`) drops requested transient RAM to **`0 MB/wave` in C++20 (`259.6 M/s`, `2.45x` over V1, `p99 3.85 ms` — outpacing the zero-virtual-call monolith by `+9%`)** and **`16.2 MB/wave` in Java 25 `JEP 519` (`223.7–227.1 M/s`, `0 ms` GC, `p99 1.44–1.72 ms` — beating the Java Fused Monolith by `+40%` to `+57%`)**.
+2. **Pattern 2 — Row Batches vs. Columnar `1,024`-Span Chunks & Selection Vectors (`OTel-Arrow` / `DuckDB` Pattern):**
+   - Batching interface calls alone over `1.76 GB` of scattered row structs (`Modular4Stage_RowBatch1024`) **slows down by `25%–42%`** relative to `BorrowedView` (`194.7 M/s` C++, `132.5–142.2 M/s` Java) because four batch loops evict L1 cache lines across scattered heap strings.
+   - Packing `1,024`-span batches into **columnar chunks (`ColumnarSpanChunk`)** with `SpanBatch::sel[]` selection vectors keeps all four clean batch plugin interfaces while shrinking live resident memory from **`1.76 GB -> 0.72 GB` in C++20 (`-1.04 GB`)** and **`1.86 GB -> 0.73 GB` in Java 25 (`-1.13 GB`)**, cutting single-core CPU cycles by **`50%`** and `dTLB-load-misses` by **`52%`**, and propelling 16-core C++20 throughput to **`499.1 M/s` (`4.72x` over V1, `+110%` faster than the Fused Monolith, `p99 0.60 ms`)** and Java 25 to **`219.9–224.0 M/s` (`0 ms` GC pauses across `75M` spans)**.
+3. **Pattern 3 — 3-Layer W3C `traceparent` Wire Ingress Error Boundaries (`4,194,304` Frames = `832–856 MB` Wire Text):**
+   - On healthy traffic (`0.00%–0.01%` rejections), C++ `try/catch` (`71.0–73.0 M/s`) and `Expected<T, E>` (`74.7–76.6 M/s`) tie (`Zero-Cost Itanium ABI` happy path), while at **`5.00%` untrusted edge rejections (`209,716` bad frames/wave)**, C++ `try/catch` drops to `60.7 M/s` (retiring **`+3.1 Billion` extra stack-unwinding instructions/wave** vs. `Expected<T, E>` at **`79.2 M/s`, `+30%`** and `1,024-Batch` at **`80.0 M/s`, `+32%`**).
+   - In Java 25 `JEP 519` at `5.00%` rejections, `Throwable.fillInStackTrace()` allocates **`+136–141 MB/wave` of stack-trace snapshots** (`38.6 M/s`, `p99 4.49 ms`) compared to Java 25 **`sealed interface` pattern-matching `switch` (`43.0 M/s`, cutting `p99` in half to `2.25 ms`)** and **`1,024`-Frame Batch Collectors (`42.5 M/s`, only `7.9 MB/wave` requested RAM)**.
 
 ---
 
 ## Reproduction Commands
 
 ```bash
-# 1. Run C++20 GoogleTest (GCC & Clang) and Java 25 LTS JUnit 5 parity suites
+# 1. Run C++20 GoogleTest (GCC & Clang) and Java 25 LTS JUnit 5 end-to-end parity suites
 bazel test -c opt --config=java25 \
   //common/modular_telemetry:modular_telemetry_test \
   //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_test
@@ -54,7 +54,4 @@ taskset -c 0-15 bazel run -c opt --config=java25 \
   //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics
 taskset -c 0-15 bazel run -c opt --config=java25 \
   //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics_compact
-
-# 4. Run full end-to-end bare-metal forensic, dual-compiler archive disassembly & Linux perf stat runner
-./episodes/high_performance/21_clean_architecture_without_tax/run_ep21_forensics.sh
 ```
