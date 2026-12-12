@@ -659,45 +659,56 @@ struct AgedRuleTableFixture {
  *        sequence for Story 1A (`scan_every` controls how many unsubscribes
  *        occur per periodic full-table rule evaluation sweep).
  */
+inline constexpr std::size_t kDefaultRuleScanEvery = 8;
+inline constexpr std::size_t kTombstoneCompactionThreshold = 128U;
+
 struct RuleTableWorkload {
   std::vector<SubscriptionRule> initial_rules;
   std::vector<std::uint64_t> unsubscribe_ids;
   std::vector<SubscriptionRule> replacement_rules;
-  std::size_t scan_every = 8;
+  std::size_t scan_every = kDefaultRuleScanEvery;
+};
+
+/**
+ * @struct RuleTableWorkloadOptions
+ * @brief Cohesive parameters controlling Story 1A subscription rule synthesis.
+ */
+struct RuleTableWorkloadOptions {
+  std::size_t rule_count = 0;
+  std::size_t num_unsubscribes = 0;
+  std::size_t scan_every = kDefaultRuleScanEvery;
+  std::uint64_t seed = kSeedTasks;
 };
 
 /**
  * @brief Builds a deterministic Story 1A active subscription evaluator
  * workload.
- * @param rule_count Active rule count `N`.
- * @param num_unsubscribes Number of mid-table unsubscribe + subscribe cycles.
- * @param scan_every Full-table evaluation sweep cadence (every K unsubscribes).
- * @param seed Deterministic PRNG seed.
+ * @param options Active rule count, unsubscribe cycles, scan cadence, and seed.
  * @return Populated `RuleTableWorkload`.
  */
 [[nodiscard]] inline RuleTableWorkload BuildRuleTableWorkload(
-    std::size_t rule_count, std::size_t num_unsubscribes,
-    std::size_t scan_every = 8, std::uint64_t seed = kSeedTasks) {
+    RuleTableWorkloadOptions options) {
   RuleTableWorkload wl;
-  wl.scan_every = std::max<std::size_t>(1U, scan_every);
-  wl.initial_rules.reserve(rule_count);
-  wl.unsubscribe_ids.reserve(num_unsubscribes);
-  wl.replacement_rules.reserve(num_unsubscribes);
+  wl.scan_every = std::max<std::size_t>(1U, options.scan_every);
+  wl.initial_rules.reserve(options.rule_count);
+  wl.unsubscribe_ids.reserve(options.num_unsubscribes);
+  wl.replacement_rules.reserve(options.num_unsubscribes);
 
-  std::uint64_t rng = seed;
-  for (std::size_t i = 0; i < rule_count; ++i) {
+  std::uint64_t rng = options.seed;
+  for (std::size_t i = 0; i < options.rule_count; ++i) {
     wl.initial_rules.push_back(MakeSubscriptionRule(i + 1U, rng));
   }
 
   std::vector<std::uint64_t> live_ids;
-  live_ids.reserve(rule_count);
+  live_ids.reserve(options.rule_count);
   for (const auto& r : wl.initial_rules) {
     live_ids.push_back(r.rule_id);
   }
-  std::uint64_t next_id = rule_count + 1U;
-  for (std::size_t c = 0; c < num_unsubscribes; ++c) {
-    const std::size_t lo = rule_count / 5U;
-    const std::size_t span = std::max<std::size_t>(1U, (rule_count * 3U) / 5U);
+  std::uint64_t next_id = options.rule_count + 1U;
+  for (std::size_t c = 0; c < options.num_unsubscribes; ++c) {
+    const std::size_t lo = options.rule_count / 5U;
+    const std::size_t span =
+        std::max<std::size_t>(1U, (options.rule_count * 3U) / 5U);
     const std::size_t idx =
         lo + static_cast<std::size_t>(SplitMix64(rng) % span);
     wl.unsubscribe_ids.push_back(live_ids[idx]);
@@ -779,19 +790,38 @@ struct PreAgedListUnsubscribeState {
 }
 
 /**
+ * @struct IndexedListRuleTable
+ * @brief Cohesive `std::list` rule table paired with its `rule_id -> iterator`
+ *        hash index.
+ */
+struct IndexedListRuleTable {
+  std::list<SubscriptionRule>& rules;
+  absl::flat_hash_map<std::uint64_t, std::list<SubscriptionRule>::iterator>&
+      index;
+};
+
+/**
+ * @struct IndexedVectorRuleTable
+ * @brief Cohesive `std::vector` rule table paired with its `rule_id -> slot`
+ *        hash index.
+ */
+struct IndexedVectorRuleTable {
+  std::vector<SubscriptionRule>& rules;
+  absl::flat_hash_map<std::uint64_t, std::size_t>& index;
+};
+
+/**
  * @brief Runs Story 1A on a pre-aged `std::list` paired with an `O(1)`
  *        `absl::flat_hash_map<rule_id, list::iterator>` index so unsubscribing
  *        itself requires zero pointer-chasing search.
- * @param rules Pre-aged `std::list` restored to `wl.initial_rules`.
- * @param index Pre-built `rule_id -> iterator` map matching `rules`.
+ * @param table Pre-aged `std::list` paired with its `rule_id -> iterator` map.
  * @param wl Story 1A rule table workload.
  * @return Aggregate weighted score checksum (exact parity).
  */
 [[nodiscard]] inline std::uint64_t RunRuleTableStdListIndexed(
-    std::list<SubscriptionRule>& rules,
-    absl::flat_hash_map<std::uint64_t, std::list<SubscriptionRule>::iterator>&
-        index,
-    const RuleTableWorkload& wl) {
+    IndexedListRuleTable& table, const RuleTableWorkload& wl) {
+  auto& rules = table.rules;
+  auto& index = table.index;
   std::uint64_t total_score = 0;
   for (std::size_t c = 0; c < wl.unsubscribe_ids.size(); ++c) {
     if ((c % wl.scan_every) == 0U) {
@@ -882,15 +912,14 @@ struct PreAgedListUnsubscribeState {
  *        `absl::flat_hash_map<rule_id, slot_index>` + `O(1)` swap-and-pop):
  *        zero linear search, zero compaction passes, 100% dense contiguous
  *        iteration (optimal when relative rule order does not matter).
- * @param rules Pre-allocated vector restored to `wl.initial_rules`.
- * @param index Pre-built `rule_id -> slot_index` map matching `rules`.
+ * @param table Pre-allocated vector paired with its `rule_id -> slot` map.
  * @param wl Story 1A rule table workload.
  * @return Aggregate weighted score checksum (exact parity).
  */
 [[nodiscard]] inline std::uint64_t RunRuleTableVectorIndexedSwapPop(
-    std::vector<SubscriptionRule>& rules,
-    absl::flat_hash_map<std::uint64_t, std::size_t>& index,
-    const RuleTableWorkload& wl) {
+    IndexedVectorRuleTable& table, const RuleTableWorkload& wl) {
+  auto& rules = table.rules;
+  auto& index = table.index;
   std::uint64_t total_score = 0;
   for (std::size_t c = 0; c < wl.unsubscribe_ids.size(); ++c) {
     if ((c % wl.scan_every) == 0U) {
@@ -924,15 +953,14 @@ struct PreAgedListUnsubscribeState {
  *        (`active_flag = 0`) + periodic `std::erase_if` compaction, combining
  *        `O(1)` unsubscribe with contiguous hardware-prefetched scans when
  *        rule registration order must be preserved.
- * @param rules Pre-allocated vector restored to `wl.initial_rules`.
- * @param index Pre-built `rule_id -> slot_index` map matching `rules`.
+ * @param table Pre-allocated vector paired with its `rule_id -> slot` map.
  * @param wl Story 1A rule table workload.
  * @return Aggregate weighted score checksum (exact parity).
  */
 [[nodiscard]] inline std::uint64_t RunRuleTableVectorTombstoneCompact(
-    std::vector<SubscriptionRule>& rules,
-    absl::flat_hash_map<std::uint64_t, std::size_t>& index,
-    const RuleTableWorkload& wl) {
+    IndexedVectorRuleTable& table, const RuleTableWorkload& wl) {
+  auto& rules = table.rules;
+  auto& index = table.index;
   std::uint64_t total_score = 0;
   std::size_t dead_slots = 0;
   for (std::size_t c = 0; c < wl.unsubscribe_ids.size(); ++c) {
@@ -951,7 +979,7 @@ struct PreAgedListUnsubscribeState {
     index.emplace(wl.replacement_rules[c].rule_id, rules.size());
     rules.push_back(wl.replacement_rules[c]);
 
-    if (dead_slots >= 128U) {
+    if (dead_slots >= kTombstoneCompactionThreshold) {
       std::erase_if(
           rules, [](const SubscriptionRule& r) { return r.active_flag == 0U; });
       index.clear();

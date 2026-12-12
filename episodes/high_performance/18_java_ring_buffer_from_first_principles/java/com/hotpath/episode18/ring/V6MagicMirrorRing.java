@@ -19,13 +19,6 @@ import static com.hotpath.episode18.model.TelemetryFrameLayout.CONSUMER_OFF_CHEC
 import static com.hotpath.episode18.model.TelemetryFrameLayout.CONSUMER_OFF_CURSOR;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.CONSUMER_OFF_FRAMES;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.CONSUMER_OFF_ID;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_HEADER_BYTES;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_FLAGS_TAG;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_LATENCY_US;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_PAYLOAD_LEN;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_SEQ;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_SERVICE_ID;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.FRAME_OFF_TS;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.HDR_COMMIT_CURSOR;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.HDR_DATA_CAPACITY;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.HDR_MAGIC;
@@ -37,17 +30,17 @@ import static com.hotpath.episode18.model.TelemetryFrameLayout.HDR_SHUTDOWN_FLAG
 import static com.hotpath.episode18.model.TelemetryFrameLayout.HDR_VERSION;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.INT_LE;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.LONG_LE;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.LONG_LE_UNALIGNED;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.MAX_CONSUMERS;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.PROTOCOL_VERSION;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.RING_MAGIC;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.VH_INT;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.VH_LONG;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.alignedFrameSize;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.checksumVariableFrame;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.consumerSlotOffset;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.observeVariableFrame;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.writeSyntheticVariableFrame;
 
-import com.hotpath.episode18.model.TelemetryEvent;
+import com.hotpath.episode18.model.TelemetryFrameLayout.VariableFrameWriteCursor;
 import com.hotpath.episode18.nativeinterop.LinuxMagicMirror;
 import com.hotpath.episode18.ring.V5OffHeapSegmentRing.ArenaMode;
 import com.hotpath.episode18.wait.WaitStrategy;
@@ -62,14 +55,63 @@ import java.lang.foreign.MemorySegment;
  *   <li>Handles variable-length telemetry frames ({@code 64B}, {@code 512B}, {@code 4,096B}, {@code
  *       8,192B}) as contiguous, zero-copy slices—EVEN when a frame straddles the end of the ring!
  *   <li>Uses the exact 4 KiB shared control header and 32B {@code FrameHeader} wire protocol shared
- *       with {@code cpp/telemetry_wire_protocol.h}, enabling LIVE cross-process Java 25 &lt;-&gt;
- *       C++20 zero-copy IPC!
+ *       with {@code common/java_ring_buffer/telemetry_wire_protocol.h}, enabling LIVE cross-process
+ *       Java 25 &lt;-&gt; C++20 zero-copy IPC!
  *   <li>All synchronization uses standard Java {@code VarHandle} {@code getAcquire}/{@code
  *       setRelease} on the off-heap {@code headerSegment}—ZERO locks, ZERO JNI, ZERO {@code
  *       Unsafe}, ZERO steady-state GC allocations.
  * </ul>
  */
 public final class V6MagicMirrorRing implements AutoCloseable {
+
+  private static final int SLOT_INACTIVE = 0;
+  private static final int SLOT_ACTIVE = 1;
+  private static final int NO_FREE_SLOT = -1;
+  private static final int SHUTDOWN_CLEAR = 0;
+  private static final int SHUTDOWN_SIGNALED = 1;
+  private static final long INITIAL_BYTE_CURSOR = 0L;
+
+  /** Configuration for creating an anonymous in-process Magic-Mirror ring. */
+  public record AnonymousConfig(
+      long dataCapacity, int numConsumers, WaitStrategy waitStrategy, ArenaMode arenaMode) {}
+
+  /** Configuration for creating a named POSIX shared-memory IPC Magic-Mirror ring. */
+  public record SharedIpcConfig(
+      String shmBaseName,
+      long dataCapacity,
+      int numConsumers,
+      WaitStrategy waitStrategy,
+      ArenaMode arenaMode) {}
+
+  /**
+   * Reusable zero-allocation producer batch cursor specifying a contiguous batch of variable-length
+   * telemetry frames to publish (mirrors C++20 {@code FrameBatchPublishSpec}).
+   */
+  public static final class FrameBatchPublishCursor {
+    public long startSeq;
+    public int count;
+    public long timestampNs;
+    public MemorySegment payloadTemplate;
+    public int payloadLength;
+
+    public FrameBatchPublishCursor(MemorySegment payloadTemplate, int payloadLength) {
+      this.payloadTemplate = payloadTemplate;
+      this.payloadLength = payloadLength;
+    }
+
+    public FrameBatchPublishCursor reset(long startSeq, int count, long timestampNs) {
+      this.startSeq = startSeq;
+      this.count = count;
+      this.timestampNs = timestampNs;
+      return this;
+    }
+  }
+
+  private record RingInitSpec(
+      LinuxMagicMirror mirror,
+      int initialConsumers,
+      WaitStrategy waitStrategy,
+      boolean initializeHeader) {}
 
   private final LinuxMagicMirror mirror;
   private final MemorySegment header;
@@ -79,38 +121,35 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   private final WaitStrategy waitStrategy;
 
   // Producer-local state (never touched by consumers -> zero false sharing!)
-  private long localProducerByteCursor = 0L;
-  private long cachedMinConsumerByteCursor = 0L;
-  private int numActiveConsumers;
+  private final VariableFrameWriteCursor frameWriteCursor = new VariableFrameWriteCursor();
+  private long localProducerByteCursor = INITIAL_BYTE_CURSOR;
+  private long cachedMinConsumerByteCursor = INITIAL_BYTE_CURSOR;
+  private final int numActiveConsumers;
 
-  private V6MagicMirrorRing(
-      LinuxMagicMirror mirror,
-      int initialConsumers,
-      WaitStrategy waitStrategy,
-      boolean initializeHeader) {
-    this.mirror = mirror;
-    this.header = mirror.headerSegment();
-    this.data = mirror.mirroredDataSegment();
-    this.capacity = mirror.dataCapacity();
-    this.dataMask = capacity - 1L;
-    this.waitStrategy = waitStrategy;
-    this.numActiveConsumers = initialConsumers;
+  private V6MagicMirrorRing(RingInitSpec spec) {
+    this.mirror = spec.mirror();
+    this.header = this.mirror.headerSegment();
+    this.data = this.mirror.mirroredDataSegment();
+    this.capacity = this.mirror.dataCapacity();
+    this.dataMask = this.capacity - 1L;
+    this.waitStrategy = spec.waitStrategy();
+    this.numActiveConsumers = spec.initialConsumers();
 
-    if (initializeHeader) {
+    if (spec.initializeHeader()) {
       header.set(LONG_LE, HDR_DATA_CAPACITY, capacity);
       header.set(INT_LE, HDR_VERSION, PROTOCOL_VERSION);
       header.set(INT_LE, HDR_MAX_CONSUMERS, MAX_CONSUMERS);
-      VH_LONG.setRelease(header, HDR_PRODUCER_CURSOR, 0L);
-      VH_LONG.setRelease(header, HDR_COMMIT_CURSOR, 0L);
-      VH_INT.setRelease(header, HDR_SHUTDOWN_FLAG, 0);
+      VH_LONG.setRelease(header, HDR_PRODUCER_CURSOR, INITIAL_BYTE_CURSOR);
+      VH_LONG.setRelease(header, HDR_COMMIT_CURSOR, INITIAL_BYTE_CURSOR);
+      VH_INT.setRelease(header, HDR_SHUTDOWN_FLAG, SHUTDOWN_CLEAR);
       VH_LONG.setRelease(header, HDR_PRODUCED_FRAMES, 0L);
       VH_LONG.setRelease(header, HDR_PRODUCER_CHECKSUM, 0L);
 
-      for (int i = 0; i < initialConsumers; i++) {
+      for (int i = 0; i < this.numActiveConsumers; i++) {
         long slotOff = consumerSlotOffset(i);
         header.set(INT_LE, slotOff + CONSUMER_OFF_ID, i);
-        VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CURSOR, 0L);
-        VH_INT.setRelease(header, slotOff + CONSUMER_OFF_ACTIVE, 1);
+        VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CURSOR, INITIAL_BYTE_CURSOR);
+        VH_INT.setRelease(header, slotOff + CONSUMER_OFF_ACTIVE, SLOT_ACTIVE);
       }
       // Publish RING_MAGIC last with release semantics so IPC attachers see initialized metadata.
       VH_LONG.setRelease(header, HDR_MAGIC, RING_MAGIC);
@@ -118,29 +157,27 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   }
 
   /** Creates an in-process Magic-Mirror broadcast ring backed by Linux {@code memfd_create}. */
-  public static V6MagicMirrorRing createAnonymous(
-      long dataCapacity, int numConsumers, WaitStrategy waitStrategy, ArenaMode arenaMode) {
-    LinuxMagicMirror mirror = LinuxMagicMirror.createAnonymous(dataCapacity, arenaMode);
-    return new V6MagicMirrorRing(mirror, numConsumers, waitStrategy, true);
+  public static V6MagicMirrorRing createAnonymous(AnonymousConfig config) {
+    LinuxMagicMirror mirror =
+        LinuxMagicMirror.createAnonymous(config.dataCapacity(), config.arenaMode());
+    return new V6MagicMirrorRing(
+        new RingInitSpec(mirror, config.numConsumers(), config.waitStrategy(), true));
   }
 
   /** Creates a cross-process POSIX shared-memory Magic-Mirror ring for Java &lt;-&gt; C++ IPC. */
-  public static V6MagicMirrorRing createSharedIpc(
-      String shmBaseName,
-      long dataCapacity,
-      int numConsumers,
-      WaitStrategy waitStrategy,
-      ArenaMode arenaMode) {
+  public static V6MagicMirrorRing createSharedIpc(SharedIpcConfig config) {
     LinuxMagicMirror mirror =
-        LinuxMagicMirror.createSharedIpc(shmBaseName, dataCapacity, arenaMode);
-    return new V6MagicMirrorRing(mirror, numConsumers, waitStrategy, true);
+        LinuxMagicMirror.createSharedIpc(
+            config.shmBaseName(), config.dataCapacity(), config.arenaMode());
+    return new V6MagicMirrorRing(
+        new RingInitSpec(mirror, config.numConsumers(), config.waitStrategy(), true));
   }
 
   /** Attaches a telemetry sink process to an existing POSIX shared-memory Magic-Mirror ring. */
   public static V6MagicMirrorRing attachSharedIpc(
       String shmBaseName, WaitStrategy waitStrategy, ArenaMode arenaMode) {
     LinuxMagicMirror mirror = LinuxMagicMirror.attachSharedIpc(shmBaseName, arenaMode);
-    return new V6MagicMirrorRing(mirror, 0, waitStrategy, false);
+    return new V6MagicMirrorRing(new RingInitSpec(mirror, 0, waitStrategy, false));
   }
 
   /**
@@ -151,29 +188,25 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   public int registerConsumer() {
     for (int i = 0; i < MAX_CONSUMERS; i++) {
       long slotOff = consumerSlotOffset(i);
-      if (VH_INT.compareAndSet(header, slotOff + CONSUMER_OFF_ACTIVE, 0, 1)) {
+      if (VH_INT.compareAndSet(header, slotOff + CONSUMER_OFF_ACTIVE, SLOT_INACTIVE, SLOT_ACTIVE)) {
         header.set(INT_LE, slotOff + CONSUMER_OFF_ID, i);
-        VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CURSOR, 0L);
+        VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CURSOR, INITIAL_BYTE_CURSOR);
         return i;
       }
     }
-    return -1;
+    return NO_FREE_SLOT;
   }
 
   /**
-   * Publishes a batch of {@code count} variable-length telemetry frames with ONE {@code setRelease}
-   * on {@code commitCursor}. Thanks to the Magic Mirror, every frame write is contiguous even when
-   * it physically wraps past {@code capacity}!
+   * Publishes a batch of {@code batch.count} variable-length telemetry frames with ONE {@code
+   * setRelease} on {@code commitCursor}. Thanks to the Magic Mirror, every frame write is
+   * contiguous even when it physically wraps past {@code capacity}!
    *
-   * @param payloadTemplate pre-filled off-heap payload template ({@code payloadLength} bytes).
    * @return XOR checksum accumulated over all published frames in this batch.
    */
-  public long publishFrameBatch(
-      long startSeq,
-      int count,
-      long timestampNs,
-      MemorySegment payloadTemplate,
-      int payloadLength) {
+  public long publishFrameBatch(FrameBatchPublishCursor batch) {
+    final int payloadLength = batch.payloadLength;
+    final int count = batch.count;
     final int frameSize = alignedFrameSize(payloadLength);
     final long totalBytes = (long) count * frameSize;
     final long targetEndByte = localProducerByteCursor + totalBytes;
@@ -190,54 +223,19 @@ public final class V6MagicMirrorRing implements AutoCloseable {
 
     final MemorySegment ringData = this.data;
     final long mask = this.dataMask;
+    final VariableFrameWriteCursor writeCursor = this.frameWriteCursor;
+    writeCursor.timestampNs = batch.timestampNs;
+    writeCursor.payloadTemplate = batch.payloadTemplate;
+    writeCursor.payloadLength = payloadLength;
+
     long cursor = localProducerByteCursor;
     long batchChecksum = 0L;
+    final long startSeq = batch.startSeq;
 
     for (int i = 0; i < count; i++) {
-      long seq = startSeq + i;
+      writeCursor.sequence = startSeq + i;
       long offset = cursor & mask;
-      int serviceId = (int) (seq & 63L);
-      int latencyUs = 120 + (int) ((seq * 37L) & 4095L);
-      int flagsAndTag =
-          ((seq & 127L) == 0)
-              ? TelemetryEvent.FLAG_ERROR
-              : (latencyUs > 3500 ? TelemetryEvent.FLAG_SLOW_SPAN : 0);
-
-      // Write 32B aligned FrameHeader directly into mirrored native memory
-      ringData.set(LONG_LE, offset + FRAME_OFF_SEQ, seq);
-      ringData.set(LONG_LE, offset + FRAME_OFF_TS, timestampNs);
-      ringData.set(INT_LE, offset + FRAME_OFF_SERVICE_ID, serviceId);
-      ringData.set(INT_LE, offset + FRAME_OFF_LATENCY_US, latencyUs);
-      ringData.set(INT_LE, offset + FRAME_OFF_PAYLOAD_LEN, payloadLength);
-      ringData.set(INT_LE, offset + FRAME_OFF_FLAGS_TAG, flagsAndTag);
-
-      // Write contiguous payload across boundary with ZERO wrap-around branch!
-      long payloadOff = offset + FRAME_HEADER_BYTES;
-      if (payloadLength > 0) {
-        MemorySegment.copy(payloadTemplate, 0L, ringData, payloadOff, payloadLength);
-      }
-      // Stamp unique per-sequence sentinel words at BOTH start and end of payload to catch any
-      // wrap-around tearing or truncation across Java <-> C++!
-      long firstWord = 0xA11CE000_00000000L ^ (seq * 0x9E3779B97F4A7C15L);
-      long lastWord = 0xB0B00000_00000000L ^ Long.rotateLeft(seq, 23);
-      if (payloadLength >= 8) {
-        ringData.set(LONG_LE, payloadOff, firstWord);
-        ringData.set(LONG_LE_UNALIGNED, payloadOff + (payloadLength - 8L), lastWord);
-      } else {
-        firstWord = 0L;
-        lastWord = 0L;
-      }
-
-      batchChecksum ^=
-          checksumVariableFrame(
-              seq,
-              timestampNs,
-              serviceId,
-              latencyUs,
-              payloadLength,
-              flagsAndTag,
-              firstWord,
-              lastWord);
+      batchChecksum ^= writeSyntheticVariableFrame(ringData, offset, writeCursor);
       cursor += frameSize;
     }
 
@@ -249,18 +247,18 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   }
 
   /**
-   * Drains up to {@code maxFrames} variable-length frames for sink {@code consumerId} with ONE
-   * {@code getAcquire} on {@code commitCursor} and ONE {@code setRelease} on the consumer cursor.
+   * Drains up to {@code maxFrames} variable-length frames for {@code sink} ({@code sink.sinkId})
+   * with ONE {@code getAcquire} on {@code commitCursor} and ONE {@code setRelease} on the consumer
+   * cursor.
    *
    * @return updated consumer byte cursor after draining available frames (or unchanged if shutdown
    *     was observed with zero remaining bytes).
    */
-  public long drainFrames(
-      int consumerId, long localConsumerByteCursor, int maxFrames, TelemetrySinkState sink) {
+  public long drainFrames(TelemetrySinkState sink, long localConsumerByteCursor, int maxFrames) {
     long commit = (long) VH_LONG.getAcquire(header, HDR_COMMIT_CURSOR);
     int spin = 0;
     while (localConsumerByteCursor >= commit) {
-      if ((int) VH_INT.getAcquire(header, HDR_SHUTDOWN_FLAG) != 0) {
+      if ((int) VH_INT.getAcquire(header, HDR_SHUTDOWN_FLAG) != SHUTDOWN_CLEAR) {
         commit = (long) VH_LONG.getAcquire(header, HDR_COMMIT_CURSOR);
         if (localConsumerByteCursor >= commit) {
           return localConsumerByteCursor;
@@ -278,32 +276,12 @@ public final class V6MagicMirrorRing implements AutoCloseable {
 
     while (cursor < commit && drained < maxFrames) {
       long offset = cursor & mask;
-      // Thanks to the Magic Mirror, header + payload are 100% contiguous even across capacity!
-      long seq = ringData.get(LONG_LE, offset + FRAME_OFF_SEQ);
-      long ts = ringData.get(LONG_LE, offset + FRAME_OFF_TS);
-      int serviceId = ringData.get(INT_LE, offset + FRAME_OFF_SERVICE_ID);
-      int latencyUs = ringData.get(INT_LE, offset + FRAME_OFF_LATENCY_US);
-      int payloadLen = ringData.get(INT_LE, offset + FRAME_OFF_PAYLOAD_LEN);
-      int flagsAndTag = ringData.get(INT_LE, offset + FRAME_OFF_FLAGS_TAG);
-
-      long firstWord = 0L;
-      long lastWord = 0L;
-      if (payloadLen >= 8) {
-        long payloadOff = offset + FRAME_HEADER_BYTES;
-        firstWord = ringData.get(LONG_LE, payloadOff);
-        lastWord = ringData.get(LONG_LE_UNALIGNED, payloadOff + (payloadLen - 8L));
-      }
-      long csum =
-          checksumVariableFrame(
-              seq, ts, serviceId, latencyUs, payloadLen, flagsAndTag, firstWord, lastWord);
-      sink.acceptOffHeap(csum, ts, flagsAndTag, latencyUs, payloadLen);
-
-      cursor += alignedFrameSize(payloadLen);
+      cursor += observeVariableFrame(ringData, offset, sink);
       drained++;
     }
 
     // Amortized single release store for the consumer's cursor
-    long slotOff = consumerSlotOffset(consumerId);
+    long slotOff = consumerSlotOffset(sink.sinkId);
     VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CURSOR, cursor);
     return cursor;
   }
@@ -312,20 +290,20 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   public void signalShutdown(long totalFramesProduced, long producerChecksum) {
     VH_LONG.setRelease(header, HDR_PRODUCED_FRAMES, totalFramesProduced);
     VH_LONG.setRelease(header, HDR_PRODUCER_CHECKSUM, producerChecksum);
-    VH_INT.setRelease(header, HDR_SHUTDOWN_FLAG, 1);
+    VH_INT.setRelease(header, HDR_SHUTDOWN_FLAG, SHUTDOWN_SIGNALED);
   }
 
   /**
    * Publishes consumer summary stats into its shared header slot (for cross-process verification).
    */
-  public void publishConsumerSummary(int consumerId, TelemetrySinkState sink) {
-    long slotOff = consumerSlotOffset(consumerId);
+  public void publishConsumerSummary(TelemetrySinkState sink) {
+    long slotOff = consumerSlotOffset(sink.sinkId);
     VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_FRAMES, sink.eventsConsumed);
     VH_LONG.setRelease(header, slotOff + CONSUMER_OFF_CHECKSUM, sink.checksum);
   }
 
   public boolean isShutdown() {
-    return (int) VH_INT.getAcquire(header, HDR_SHUTDOWN_FLAG) != 0;
+    return (int) VH_INT.getAcquire(header, HDR_SHUTDOWN_FLAG) != SHUTDOWN_CLEAR;
   }
 
   public long commitByteCursor() {
@@ -356,7 +334,7 @@ public final class V6MagicMirrorRing implements AutoCloseable {
     int count = 0;
     for (int i = 0; i < MAX_CONSUMERS; i++) {
       long slotOff = consumerSlotOffset(i);
-      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != 0) {
+      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != SLOT_INACTIVE) {
         count++;
       }
     }
@@ -367,7 +345,7 @@ public final class V6MagicMirrorRing implements AutoCloseable {
   public boolean allActiveConsumersReached(long targetByteCursor) {
     for (int i = 0; i < MAX_CONSUMERS; i++) {
       long slotOff = consumerSlotOffset(i);
-      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != 0) {
+      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != SLOT_INACTIVE) {
         long c = (long) VH_LONG.getAcquire(header, slotOff + CONSUMER_OFF_CURSOR);
         if (c < targetByteCursor) {
           return false;
@@ -382,7 +360,7 @@ public final class V6MagicMirrorRing implements AutoCloseable {
     int limit = Math.max(numActiveConsumers, MAX_CONSUMERS);
     for (int i = 0; i < limit; i++) {
       long slotOff = consumerSlotOffset(i);
-      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != 0) {
+      if ((int) VH_INT.getAcquire(header, slotOff + CONSUMER_OFF_ACTIVE) != SLOT_INACTIVE) {
         long c = (long) VH_LONG.getAcquire(header, slotOff + CONSUMER_OFF_CURSOR);
         if (c < min) {
           min = c;

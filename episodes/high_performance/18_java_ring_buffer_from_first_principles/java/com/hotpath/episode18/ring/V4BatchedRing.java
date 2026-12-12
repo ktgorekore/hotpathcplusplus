@@ -14,6 +14,7 @@
 
 package com.hotpath.episode18.ring;
 
+import com.hotpath.episode18.model.TelemetryEvent;
 import com.hotpath.episode18.model.TelemetrySlot;
 import com.hotpath.episode18.wait.WaitStrategy;
 
@@ -36,6 +37,20 @@ import com.hotpath.episode18.wait.WaitStrategy;
  */
 public final class V4BatchedRing {
 
+  private static final long INITIAL_CURSOR_VALUE = -1L;
+  private static final int HEAP_AGING_SPACER_BYTES = 384;
+  private static final int XORSHIFT_A = 13;
+  private static final int XORSHIFT_B = 7;
+  private static final int XORSHIFT_C = 17;
+
+  /** Configuration options for constructing a {@link V4BatchedRing}. */
+  public record Config(
+      int capacity, int numConsumers, WaitStrategy waitStrategy, boolean scatterHeapSlots) {
+    public Config(int capacity, int numConsumers, WaitStrategy waitStrategy) {
+      this(capacity, numConsumers, waitStrategy, false);
+    }
+  }
+
   private final TelemetrySlot[] slots;
 
   // Retained live spacer objects when simulating aged/scattered heap object addresses
@@ -46,13 +61,13 @@ public final class V4BatchedRing {
   private final int mask;
   private final WaitStrategy waitStrategy;
 
-  private final PaddedSequence producerCursor = new PaddedSequence(-1L);
+  private final PaddedSequence producerCursor = new PaddedSequence(INITIAL_CURSOR_VALUE);
   private final PaddedSequence[] consumerCursors;
 
-  private long cachedMinConsumerSeq = -1L;
+  private long cachedMinConsumerSeq = INITIAL_CURSOR_VALUE;
 
   public V4BatchedRing(int capacity, int numConsumers, WaitStrategy waitStrategy) {
-    this(capacity, numConsumers, waitStrategy, false);
+    this(new Config(capacity, numConsumers, waitStrategy, false));
   }
 
   /**
@@ -60,34 +75,34 @@ public final class V4BatchedRing {
    * false}) or pre-aged, non-contiguous heap slot addresses ({@code scatterHeapSlots = true}) to
    * model long-lived JVM services after interleaved allocations and promotion scatter.
    */
-  public V4BatchedRing(
-      int capacity, int numConsumers, WaitStrategy waitStrategy, boolean scatterHeapSlots) {
-    if (capacity <= 0 || (capacity & (capacity - 1)) != 0) {
+  public V4BatchedRing(Config config) {
+    int ringCapacity = config.capacity();
+    if (ringCapacity <= 0 || (ringCapacity & (ringCapacity - 1)) != 0) {
       throw new IllegalArgumentException("capacity must be a power of two");
     }
-    this.capacity = capacity;
-    this.mask = capacity - 1;
-    this.waitStrategy = waitStrategy;
-    this.slots = new TelemetrySlot[capacity];
-    if (!scatterHeapSlots) {
+    this.capacity = ringCapacity;
+    this.mask = ringCapacity - 1;
+    this.waitStrategy = config.waitStrategy();
+    this.slots = new TelemetrySlot[ringCapacity];
+    if (!config.scatterHeapSlots()) {
       this.heapAgingRetainer = null;
-      for (int i = 0; i < capacity; i++) {
+      for (int i = 0; i < ringCapacity; i++) {
         this.slots[i] = new TelemetrySlot();
       }
     } else {
       // Interleave each TelemetrySlot with retained spacer allocations (~384B stride across pages)
       // and deterministically permute array references so sequential ring indices no longer walk
       // bump-pointer-contiguous TLAB addresses!
-      Object[] spacers = new Object[capacity];
-      for (int i = 0; i < capacity; i++) {
-        spacers[i] = new byte[384];
+      Object[] spacers = new Object[ringCapacity];
+      for (int i = 0; i < ringCapacity; i++) {
+        spacers[i] = new byte[HEAP_AGING_SPACER_BYTES];
         this.slots[i] = new TelemetrySlot();
       }
-      long rng = 0x9E3779B97F4A7C15L;
-      for (int i = capacity - 1; i > 0; i--) {
-        rng ^= (rng << 13);
-        rng ^= (rng >>> 7);
-        rng ^= (rng << 17);
+      long rng = TelemetryEvent.GOLDEN_RATIO_64;
+      for (int i = ringCapacity - 1; i > 0; i--) {
+        rng ^= (rng << XORSHIFT_A);
+        rng ^= (rng >>> XORSHIFT_B);
+        rng ^= (rng << XORSHIFT_C);
         int j = (int) (Long.remainderUnsigned(rng, i + 1L));
         TelemetrySlot tmp = this.slots[i];
         this.slots[i] = this.slots[j];
@@ -95,9 +110,10 @@ public final class V4BatchedRing {
       }
       this.heapAgingRetainer = spacers;
     }
+    int numConsumers = config.numConsumers();
     this.consumerCursors = new PaddedSequence[numConsumers];
     for (int i = 0; i < numConsumers; i++) {
-      this.consumerCursors[i] = new PaddedSequence(-1L);
+      this.consumerCursors[i] = new PaddedSequence(INITIAL_CURSOR_VALUE);
     }
   }
 
@@ -142,12 +158,12 @@ public final class V4BatchedRing {
   }
 
   /**
-   * Drains up to {@code maxBatch} already-available events for sink {@code consumerId} with ONE
-   * {@code getAcquire} at entry and ONE {@code setRelease} at exit.
+   * Drains up to {@code maxBatch} already-available events for {@code sink} ({@code sink.sinkId})
+   * with ONE {@code getAcquire} at entry and ONE {@code setRelease} at exit.
    *
    * @return number of events drained (&gt;= 1).
    */
-  public int drain(int consumerId, long nextSeq, int maxBatch, TelemetrySinkState sink) {
+  public int drain(TelemetrySinkState sink, long nextSeq, int maxBatch) {
     long available = producerCursor.getAcquire();
     int spin = 0;
     while (available < nextSeq) {
@@ -162,7 +178,7 @@ public final class V4BatchedRing {
       sink.accept(localSlots[(int) (s & localMask)]);
     }
     // Single consumer release commit amortized over (limit - nextSeq + 1) events!
-    consumerCursors[consumerId].setRelease(limit);
+    consumerCursors[sink.sinkId].setRelease(limit);
     return (int) (limit - nextSeq + 1L);
   }
 
@@ -170,7 +186,7 @@ public final class V4BatchedRing {
    * Non-blocking drain for multi-shard consumers ({@link V7ShardedProducerPipe}) so a sink never
    * stalls on an empty producer shard while other shards have ready batches.
    */
-  public int tryDrain(int consumerId, long nextSeq, int maxBatch, TelemetrySinkState sink) {
+  public int tryDrain(TelemetrySinkState sink, long nextSeq, int maxBatch) {
     long available = producerCursor.getAcquire();
     if (available < nextSeq) {
       return 0;
@@ -181,7 +197,7 @@ public final class V4BatchedRing {
     for (long s = nextSeq; s <= limit; s++) {
       sink.accept(localSlots[(int) (s & localMask)]);
     }
-    consumerCursors[consumerId].setRelease(limit);
+    consumerCursors[sink.sinkId].setRelease(limit);
     return (int) (limit - nextSeq + 1L);
   }
 

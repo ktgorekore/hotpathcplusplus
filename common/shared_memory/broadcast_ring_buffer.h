@@ -205,6 +205,40 @@ inline void BroadcastReader::Advance(const FrameHeader& header) {
 }
 
 /**
+ * @struct FrameMetadata
+ * @brief Copyable snapshot of a ring buffer frame's length, type, and
+ * timestamp.
+ */
+struct FrameMetadata {
+  uint32_t length = 0;
+  uint32_t type = 0;
+  int64_t timestamp = 0;
+
+  /**
+   * @brief Calculates the payload size padded to 8-byte alignment.
+   * @return The aligned payload size in bytes.
+   */
+  uint32_t AlignedPayloadSize() const { return (length + 7U) & ~7U; }
+
+  /**
+   * @brief Calculates the total size of the frame (header + aligned payload).
+   * @return The total frame size in bytes.
+   */
+  uint32_t TotalFrameSize() const {
+    return static_cast<uint32_t>(sizeof(FrameHeader)) + AlignedPayloadSize();
+  }
+};
+
+/**
+ * @struct ZeroCopyFrameView
+ * @brief Cohesive zero-copy frame metadata and shared-memory payload span.
+ */
+struct ZeroCopyFrameView {
+  FrameMetadata metadata;
+  absl::Span<const uint8_t> payload;
+};
+
+/**
  * @brief A safe, self-contained message copy from the ring buffer.
  */
 struct SafeMessage {
@@ -325,26 +359,26 @@ class BroadcastRingBuffer {
    * @brief Polls for the next available message (Zero-Copy).
    *
    * @param reader The consumer's reader state.
-   * @param header_out Reference to store the parsed FrameHeader.
-   * @return A StatusOr containing a span pointing directly to the payload in
-   * shared memory.
+   * @return A StatusOr containing the frame metadata and a span pointing
+   * directly to the payload in shared memory.
    */
-  absl::StatusOr<absl::Span<const uint8_t>> PollZeroCopy(
-      BroadcastReader& reader, FrameHeader& header_out);
+  absl::StatusOr<ZeroCopyFrameView> PollZeroCopy(BroadcastReader& reader);
 
   /**
-   * @brief Polls for the next available message and safely copies it.
+   * @brief Polls for the next available message and safely copies it into a
+   * pre-allocated `SafeMessage` buffer.
    *
    * This uses the Sequence Lock mechanism to ensure the data is not
    * overwritten by the producer while it is being copied.
    *
    * @param reader The consumer's reader state.
-   * @param header_out Reference to store the parsed FrameHeader.
-   * @param msg_out Destination SafeMessage populated with the copied payload.
-   * @return absl::Status Ok on success, or an error/unavailable status.
+   * @param msg_out Non-null destination SafeMessage populated with the copied
+   * payload (reusing existing `msg_out->payload` capacity).
+   * @return A StatusOr containing the copied frame's FrameMetadata on success,
+   * or an error/unavailable status.
    */
-  absl::Status PollCopy(BroadcastReader& reader, FrameHeader& header_out,
-                        SafeMessage& msg_out);
+  absl::StatusOr<FrameMetadata> PollCopy(BroadcastReader& reader,
+                                         SafeMessage* msg_out);
 
   /**
    * @brief Polls for a batch of messages and copies them into a pre-allocated
@@ -356,12 +390,12 @@ class BroadcastRingBuffer {
    *
    * @param reader The consumer's reader state.
    * @param max_messages The maximum number of messages to read.
-   * @param messages_out Vector to populate with messages.
+   * @param messages_out Non-null vector populated with messages.
    * @return A StatusOr containing the number of messages successfully read.
    */
   absl::StatusOr<size_t> PollCopyBatch(BroadcastReader& reader,
                                        size_t max_messages,
-                                       std::vector<SafeMessage>& messages_out);
+                                       std::vector<SafeMessage>* messages_out);
 
   /**
    * @brief Acknowledges reading of a frame and updates the reader's cursor in
@@ -389,8 +423,14 @@ class BroadcastRingBuffer {
   uint64_t capacity() const { return capacity_; }
 
  private:
-  BroadcastRingBuffer(MemoryMap metadata_map, MemoryMap data_map,
-                      bool is_producer, int64_t evict_timeout_ns);
+  struct InitSpec {
+    MemoryMap metadata_map;
+    MemoryMap data_map;
+    bool is_producer = false;
+    int64_t evict_timeout_ns = 0;
+  };
+
+  explicit BroadcastRingBuffer(InitSpec spec);
 
   MemoryMap metadata_map_;
   MemoryMap data_map_;

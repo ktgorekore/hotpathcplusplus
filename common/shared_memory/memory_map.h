@@ -47,20 +47,40 @@ class MemoryMap {
                                           bool use_magic_mirror = false);
 
   /**
-   * @brief Opens an EXISTING shared memory segment.
+   * @struct OpenOptions
+   * @brief Cohesive parameters for opening an existing shared memory segment.
+   */
+  struct OpenOptions {
+    std::string name;
+    size_t size = 0;
+    bool readonly = false;
+    bool use_magic_mirror = false;
+  };
+
+  /**
+   * @brief Opens an EXISTING shared memory segment using explicit options.
    *
    * Fails if the segment does not exist.
    *
-   * @param name The name of the shared memory object.
-   * @param size The size of the shared memory segment in bytes.
-   * @param readonly If true, maps the memory as read-only.
-   * @param use_magic_mirror If true, maps the segment twice.
+   * @param options Segment name, size in bytes, read-only flag, and magic
+   *        mirror flag.
    * @return A StatusOr containing the MemoryMap instance on success, or an
    * error status.
    */
-  static absl::StatusOr<MemoryMap> Open(const std::string& name, size_t size,
-                                        bool readonly = false,
-                                        bool use_magic_mirror = false);
+  static absl::StatusOr<MemoryMap> Open(const OpenOptions& options);
+
+  /**
+   * @brief Opens an EXISTING read-write shared memory segment without magic
+   *        mirroring.
+   *
+   * @param name The name of the shared memory object.
+   * @param size The size of the shared memory segment in bytes.
+   * @return A StatusOr containing the MemoryMap instance on success, or an
+   * error status.
+   */
+  static absl::StatusOr<MemoryMap> Open(const std::string& name, size_t size) {
+    return Open(OpenOptions{.name = name, .size = size});
+  }
 
   /**
    * @brief Opens an existing shared memory segment or creates it if it doesn't
@@ -138,8 +158,15 @@ class MemoryMap {
   const std::string& name() const { return name_; }
 
  private:
-  MemoryMap(std::string name, int fd, void* addr, size_t size,
-            bool is_mirrored);
+  struct OwnedMappingSpec {
+    std::string name;
+    int fd = -1;
+    void* addr = nullptr;
+    size_t size = 0;
+    bool is_mirrored = false;
+  };
+
+  explicit MemoryMap(OwnedMappingSpec spec);
 
   std::string name_;
   int fd_;

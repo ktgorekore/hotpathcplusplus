@@ -326,19 +326,20 @@ public final class JavaOrderedMapForensics {
       }
     }
 
+    /** Cohesive bundle of pre-sorted parallel primitive columns. */
+    public record SortedColumns(
+        long[] sortedKeys, long[] sortedJobs, long[] sortedUnits, int count) {}
+
     /**
      * Assigns pre-sorted primitive buffers directly.
      *
-     * @param sortedKeys sorted timestamp keys
-     * @param sortedJobs parallel job IDs
-     * @param sortedUnits parallel usage units
-     * @param count active element count
+     * @param columns pre-sorted parallel primitive columns and active count
      */
-    public void assignSorted(long[] sortedKeys, long[] sortedJobs, long[] sortedUnits, int count) {
-      this.keys = sortedKeys;
-      this.jobIds = sortedJobs;
-      this.usageUnits = sortedUnits;
-      this.size = count;
+    public void assignSorted(SortedColumns columns) {
+      this.keys = columns.sortedKeys();
+      this.jobIds = columns.sortedJobs();
+      this.usageUnits = columns.sortedUnits();
+      this.size = columns.count();
     }
 
     /**
@@ -577,7 +578,7 @@ public final class JavaOrderedMapForensics {
           di++;
         }
       }
-      snapshot.assignSorted(mk, mj, mu, out);
+      snapshot.assignSorted(new ColumnarFlatSnapshot.SortedColumns(mk, mj, mu, out));
       delta = new ColumnarFlatSnapshot();
       tombstones.clear();
       compactions++;
@@ -672,6 +673,14 @@ public final class JavaOrderedMapForensics {
       return (LeafNode) cur;
     }
 
+    private static final class InsertEntry {
+      long tsKey;
+      long jobId;
+      long units;
+    }
+
+    private final InsertEntry insertCursor = new InsertEntry();
+
     /**
      * Inserts or updates {@code (tsKey, jobId, units)} in sorted order.
      *
@@ -680,7 +689,10 @@ public final class JavaOrderedMapForensics {
      * @param units usage units
      */
     public void put(long tsKey, long jobId, long units) {
-      Split split = insertRec(root, tsKey, jobId, units);
+      insertCursor.tsKey = tsKey;
+      insertCursor.jobId = jobId;
+      insertCursor.units = units;
+      Split split = insertRec(root, insertCursor);
       if (split != null) {
         InternalNode newRoot = new InternalNode();
         newRoot.numKeys = 1;
@@ -693,7 +705,10 @@ public final class JavaOrderedMapForensics {
 
     private record Split(long promoteKey, Node rightNode) {}
 
-    private Split insertRec(Node node, long tsKey, long jobId, long units) {
+    private Split insertRec(Node node, InsertEntry entry) {
+      final long tsKey = entry.tsKey;
+      final long jobId = entry.jobId;
+      final long units = entry.units;
       if (node.isLeaf()) {
         LeafNode leaf = (LeafNode) node;
         int pos = findFirstGe(leaf.keys, leaf.numKeys, tsKey);
@@ -731,7 +746,7 @@ public final class JavaOrderedMapForensics {
 
       InternalNode in = (InternalNode) node;
       int ci = childIndex(in.keys, in.numKeys, tsKey);
-      Split childSplit = insertRec(in.children[ci], tsKey, jobId, units);
+      Split childSplit = insertRec(in.children[ci], entry);
       if (childSplit == null) {
         return null;
       }
@@ -1096,9 +1111,14 @@ public final class JavaOrderedMapForensics {
     long run();
   }
 
+  private record MedianNsPlan(int warmup, int iters, int ops) {}
+
   private static volatile long blackholeSink;
 
-  private static double measureMedianNs(int warmup, int iters, int ops, LongWorkload fn) {
+  private static double measureMedianNs(MedianNsPlan plan, LongWorkload fn) {
+    final int warmup = plan.warmup();
+    final int iters = plan.iters();
+    final int ops = plan.ops();
     for (int w = 0; w < warmup; w++) {
       blackholeSink ^= fn.run();
     }
@@ -1180,11 +1200,10 @@ public final class JavaOrderedMapForensics {
     }
 
     final int cfgOps = 1_000_000;
+    final MedianNsPlan cfgPlan = new MedianNsPlan(2, 3, cfgOps);
     double cfgTreeNs =
         measureMedianNs(
-            2,
-            3,
-            cfgOps,
+            cfgPlan,
             () -> {
               long s = 0;
               for (int i = 0; i < cfgOps; i++) {
@@ -1197,9 +1216,7 @@ public final class JavaOrderedMapForensics {
             });
     double cfgBtNs =
         measureMedianNs(
-            2,
-            3,
-            cfgOps,
+            cfgPlan,
             () -> {
               long s = 0;
               for (int i = 0; i < cfgOps; i++) {
@@ -1209,9 +1226,7 @@ public final class JavaOrderedMapForensics {
             });
     double cfgFlatNs =
         measureMedianNs(
-            2,
-            3,
-            cfgOps,
+            cfgPlan,
             () -> {
               long s = 0;
               for (int i = 0; i < cfgOps; i++) {
@@ -1244,11 +1259,10 @@ public final class JavaOrderedMapForensics {
     }
     Arrays.fill(btAge, null);
 
+    final MedianNsPlan winPlan = new MedianNsPlan(2, 3, winOps);
     double winTreeUs =
         measureMedianNs(
-                2,
-                3,
-                winOps,
+                winPlan,
                 () -> {
                   long s = 0;
                   for (int i = 0; i < winOps; i++) {
@@ -1265,9 +1279,7 @@ public final class JavaOrderedMapForensics {
             / 1000.0;
     double winObjListUs =
         measureMedianNs(
-                2,
-                3,
-                winOps,
+                winPlan,
                 () -> {
                   long s = 0;
                   for (int i = 0; i < winOps; i++) {
@@ -1278,9 +1290,7 @@ public final class JavaOrderedMapForensics {
             / 1000.0;
     double winBtUs =
         measureMedianNs(
-                2,
-                3,
-                winOps,
+                winPlan,
                 () -> {
                   long s = 0;
                   for (int i = 0; i < winOps; i++) {
@@ -1291,9 +1301,7 @@ public final class JavaOrderedMapForensics {
             / 1000.0;
     double winColFlatUs =
         measureMedianNs(
-                2,
-                3,
-                winOps,
+                winPlan,
                 () -> {
                   long s = 0;
                   for (int i = 0; i < winOps; i++) {
@@ -1329,9 +1337,7 @@ public final class JavaOrderedMapForensics {
 
     double bufMixUs =
         measureMedianNs(
-                1,
-                3,
-                mixOps,
+                new MedianNsPlan(1, 3, mixOps),
                 () -> {
                   long[] active = initKeys.clone();
                   BufferedColumnarWindow buf = new BufferedColumnarWindow(2048);
@@ -1377,9 +1383,7 @@ public final class JavaOrderedMapForensics {
     final long[] treeSeq = {mixN + 100L};
     double dualTreeNs =
         measureMedianNs(
-            1,
-            3,
-            dualOps,
+            new MedianNsPlan(1, 3, dualOps),
             () -> {
               SplitMixRng rng = new SplitMixRng(0xD0A3L + treeSeq[0]);
               long s = 0;
@@ -1401,9 +1405,7 @@ public final class JavaOrderedMapForensics {
     final long[] btSeq = {mixN + 100L};
     double dualBtNs =
         measureMedianNs(
-            1,
-            3,
-            dualOps,
+            new MedianNsPlan(1, 3, dualOps),
             () -> {
               SplitMixRng rng = new SplitMixRng(0xD0A3L + btSeq[0]);
               long s = 0;

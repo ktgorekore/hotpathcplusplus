@@ -58,9 +58,14 @@ struct PolicySharedState {
       map = std::make_unique<MapT>(kBenchPolicyKeys * 2);
       PopulateAgedPolicyMap(*map, kBenchPolicyKeys, /*age_heap=*/true);
       const std::uint32_t write_pct =
-          (Skew == KeySkewMode::kHotRoute25Pct) ? 1U : 5U;
-      traces = BuildPolicyTraces(kMaxBenchThreads, kTraceBatchSize,
-                                 kBenchPolicyKeys, Skew, write_pct);
+          (Skew == KeySkewMode::kHotRoute25Pct) ? 1U : kDefaultPolicyWritePct;
+      traces = BuildPolicyTraces(PolicyTraceOptions{
+          .num_threads = kMaxBenchThreads,
+          .ops_per_thread = kTraceBatchSize,
+          .num_keys = kBenchPolicyKeys,
+          .skew = Skew,
+          .write_pct = write_pct,
+      });
     });
   }
 };
@@ -121,8 +126,12 @@ struct ConnectionSharedState {
     std::call_once(init_flag, [this]() {
       map = std::make_unique<MapT>(kBenchConnectionKeys * 2);
       PopulateAgedConnectionMap(*map, kBenchConnectionKeys, /*age_heap=*/true);
-      traces = BuildConnectionChurnTraces(kMaxBenchThreads, kTraceBatchSize,
-                                          kBenchConnectionKeys, Skew);
+      traces = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+          .num_threads = kMaxBenchThreads,
+          .ops_per_thread = kTraceBatchSize,
+          .initial_keys = kBenchConnectionKeys,
+          .skew = Skew,
+      });
     });
   }
 };
@@ -194,9 +203,12 @@ struct ShardPerCoreBenchState {
         engine->SeedInitial(MakeConnectionKey(i), MakeConnectionValue(i));
       }
       affine_traces.assign(kMaxBenchThreads, {});
-      auto raw = BuildConnectionChurnTraces(
-          kMaxBenchThreads, kTraceBatchSize * 2, kBenchConnectionKeys,
-          KeySkewMode::kUniform);
+      auto raw = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+          .num_threads = kMaxBenchThreads,
+          .ops_per_thread = kTraceBatchSize * 2,
+          .initial_keys = kBenchConnectionKeys,
+          .skew = KeySkewMode::kUniform,
+      });
       for (const auto& vec : raw) {
         for (const auto& op : vec) {
           const std::size_t owner = engine->OwnerCore(op.key);

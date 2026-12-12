@@ -36,13 +36,20 @@ import com.hotpath.episode18.wait.WaitStrategy;
  */
 public final class V7ShardedProducerPipe {
 
+  /** Configuration grouping for constructing a {@link V7ShardedProducerPipe}. */
+  public record Config(
+      int numProducers, int capacityPerShard, int numConsumers, WaitStrategy waitStrategy) {}
+
   private final V4BatchedRing[] producerShards;
 
-  public V7ShardedProducerPipe(
-      int numProducers, int capacityPerShard, int numConsumers, WaitStrategy waitStrategy) {
-    this.producerShards = new V4BatchedRing[numProducers];
-    for (int p = 0; p < numProducers; p++) {
-      this.producerShards[p] = new V4BatchedRing(capacityPerShard, numConsumers, waitStrategy);
+  public V7ShardedProducerPipe(Config config) {
+    int producers = config.numProducers();
+    this.producerShards = new V4BatchedRing[producers];
+    V4BatchedRing.Config shardConfig =
+        new V4BatchedRing.Config(
+            config.capacityPerShard(), config.numConsumers(), config.waitStrategy(), false);
+    for (int p = 0; p < producers; p++) {
+      this.producerShards[p] = new V4BatchedRing(shardConfig);
     }
   }
 

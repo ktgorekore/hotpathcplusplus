@@ -118,8 +118,12 @@ TEST(MemorySafetyTest, Battle1SpatialLookupsMatchExactNotionalAcrossRegimes) {
       GatherBatchSpan(std::span<const Order>(ds.orders),
                       std::span<const std::uint32_t>(ds.random_idx));
   const std::int64_t gather_at = GatherBatchVectorAt(ds.orders, ds.random_idx);
-  const std::int64_t gather_bitmask = GatherBatchBitmaskSafe(
-      ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(), mask);
+  const std::int64_t gather_bitmask = GatherBatchBitmaskSafe(OrderBatchQuery{
+      .orders = ds.orders.data(),
+      .indices = ds.random_idx.data(),
+      .count = ds.random_idx.size(),
+      .mask = mask,
+  });
 
   EXPECT_GT(gather_unchecked, 0);
   EXPECT_EQ(gather_unchecked, gather_hardened);
@@ -132,13 +136,21 @@ TEST(MemorySafetyTest, Battle1SpatialLookupsMatchExactNotionalAcrossRegimes) {
   const std::vector<std::uint32_t> oob_idx = {5000U};
   EXPECT_THROW((void)GatherBatchVectorAt(ds.orders, oob_idx),
                std::out_of_range);
-  EXPECT_GT(GatherBatchBitmaskSafe(ds.orders.data(), oob_idx.data(),
-                                   oob_idx.size(), mask),
+  EXPECT_GT(GatherBatchBitmaskSafe(OrderBatchQuery{
+                .orders = ds.orders.data(),
+                .indices = oob_idx.data(),
+                .count = oob_idx.size(),
+                .mask = mask,
+            }),
             0);
 
   // Regime 1C: Dependent Probe Chain
-  const std::int64_t dep_unchecked = ProbeDependentUnchecked(
-      ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(), mask);
+  const std::int64_t dep_unchecked = ProbeDependentUnchecked(OrderBatchQuery{
+      .orders = ds.orders.data(),
+      .indices = ds.random_idx.data(),
+      .count = ds.random_idx.size(),
+      .mask = mask,
+  });
   const std::int64_t dep_hardened =
       ProbeDependentHardenedTrap(ds.orders, ds.random_idx, mask);
   const std::int64_t dep_at =

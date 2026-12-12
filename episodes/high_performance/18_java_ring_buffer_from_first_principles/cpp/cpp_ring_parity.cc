@@ -102,9 +102,9 @@ void RunNaiveCppBaseline(int64_t total_events) {
     consumers.emplace_back([&, i] {
       for (int64_t s = 0; s < total_events; ++s) {
         auto r = queues[i]->Pop();
-        uint64_t csum = ComputeFrameChecksum(
+        uint64_t csum = ComputeFrameChecksum(FrameChecksumFields{
             r.sequence, r.timestamp_ns, r.service_id, r.latency_us,
-            r.payload_length, r.flags_and_tag, r.first_word, r.last_word);
+            r.payload_length, r.flags_and_tag, r.first_word, r.last_word});
         stats[i].frames_consumed++;
         stats[i].checksum ^= csum;
       }
@@ -113,19 +113,25 @@ void RunNaiveCppBaseline(int64_t total_events) {
 
   int64_t t0 = NowNs();
   uint64_t expected = 0;
+  static constexpr int32_t kDefaultPayloadBytes = 32;
   for (int64_t seq = 0; seq < total_events; ++seq) {
-    int32_t svc = static_cast<int32_t>(seq & 63LL);
-    int32_t lat = 120 + static_cast<int32_t>((seq * 37LL) & 4095LL);
-    int32_t flags =
-        ((seq & 127LL) == 0)
-            ? static_cast<int32_t>(kFlagError)
-            : (lat > 3500 ? static_cast<int32_t>(kFlagSlowSpan) : 0);
-    uint64_t w0 = 0xA11CE00000000000ULL ^
-                  (static_cast<uint64_t>(seq) * 0x9E3779B97F4A7C15ULL);
-    uint64_t w1 =
-        0xB0B0000000000000ULL ^ std::rotl(static_cast<uint64_t>(seq), 23);
-    NaiveTelemetryRecord rec{seq, t0, svc, lat, 32, flags, w0, w1};
-    expected ^= ComputeFrameChecksum(seq, t0, svc, lat, 32, flags, w0, w1);
+    int32_t svc = static_cast<int32_t>(seq & kSyntheticServiceMask);
+    int32_t lat = kSyntheticBaseLatencyUs +
+                  static_cast<int32_t>((seq * kSyntheticLatencyStride) &
+                                       kSyntheticLatencyMask);
+    int32_t flags = ((seq & kSyntheticErrorPeriodMask) == 0)
+                        ? static_cast<int32_t>(kFlagError)
+                        : (lat > kSyntheticSlowSpanThresholdUs
+                               ? static_cast<int32_t>(kFlagSlowSpan)
+                               : 0);
+    uint64_t w0 = kFirstPayloadSentinel ^
+                  (static_cast<uint64_t>(seq) * kFrameChecksumGoldenRatio);
+    uint64_t w1 = kLastPayloadSentinel ^
+                  std::rotl(static_cast<uint64_t>(seq), kLastSentinelSeqRot);
+    NaiveTelemetryRecord rec{seq,   t0, svc, lat, kDefaultPayloadBytes,
+                             flags, w0, w1};
+    expected ^= ComputeFrameChecksum(FrameChecksumFields{
+        seq, t0, svc, lat, kDefaultPayloadBytes, flags, w0, w1});
     for (int i = 0; i < kConsumers; ++i) {
       queues[i]->Push(rec);
     }
@@ -197,9 +203,9 @@ void RunBatchedMutexCppBaseline(int64_t total_events, int batch_size) {
       while (stats[i].frames_consumed < static_cast<uint64_t>(total_events)) {
         queues[i]->PopBatch(local_batch, static_cast<size_t>(batch_size));
         for (const auto& r : local_batch) {
-          uint64_t csum = ComputeFrameChecksum(
+          uint64_t csum = ComputeFrameChecksum(FrameChecksumFields{
               r.sequence, r.timestamp_ns, r.service_id, r.latency_us,
-              r.payload_length, r.flags_and_tag, r.first_word, r.last_word);
+              r.payload_length, r.flags_and_tag, r.first_word, r.last_word});
           stats[i].frames_consumed++;
           stats[i].checksum ^= csum;
         }
@@ -209,6 +215,7 @@ void RunBatchedMutexCppBaseline(int64_t total_events, int batch_size) {
 
   int64_t t0 = NowNs();
   uint64_t expected = 0;
+  static constexpr int32_t kDefaultPayloadBytes = 32;
   std::vector<NaiveTelemetryRecord> prod_batch;
   prod_batch.reserve(static_cast<size_t>(batch_size));
   int64_t seq = 0;
@@ -217,19 +224,23 @@ void RunBatchedMutexCppBaseline(int64_t total_events, int batch_size) {
     prod_batch.clear();
     for (int k = 0; k < n; ++k) {
       int64_t s = seq + k;
-      int32_t svc = static_cast<int32_t>(s & 63LL);
-      int32_t lat = 120 + static_cast<int32_t>((s * 37LL) & 4095LL);
-      int32_t flags =
-          ((s & 127LL) == 0)
-              ? static_cast<int32_t>(kFlagError)
-              : (lat > 3500 ? static_cast<int32_t>(kFlagSlowSpan) : 0);
-      uint64_t w0 = 0xA11CE00000000000ULL ^
-                    (static_cast<uint64_t>(s) * 0x9E3779B97F4A7C15ULL);
-      uint64_t w1 =
-          0xB0B0000000000000ULL ^ std::rotl(static_cast<uint64_t>(s), 23);
-      prod_batch.push_back(
-          NaiveTelemetryRecord{s, t0, svc, lat, 32, flags, w0, w1});
-      expected ^= ComputeFrameChecksum(s, t0, svc, lat, 32, flags, w0, w1);
+      int32_t svc = static_cast<int32_t>(s & kSyntheticServiceMask);
+      int32_t lat = kSyntheticBaseLatencyUs +
+                    static_cast<int32_t>((s * kSyntheticLatencyStride) &
+                                         kSyntheticLatencyMask);
+      int32_t flags = ((s & kSyntheticErrorPeriodMask) == 0)
+                          ? static_cast<int32_t>(kFlagError)
+                          : (lat > kSyntheticSlowSpanThresholdUs
+                                 ? static_cast<int32_t>(kFlagSlowSpan)
+                                 : 0);
+      uint64_t w0 = kFirstPayloadSentinel ^
+                    (static_cast<uint64_t>(s) * kFrameChecksumGoldenRatio);
+      uint64_t w1 = kLastPayloadSentinel ^
+                    std::rotl(static_cast<uint64_t>(s), kLastSentinelSeqRot);
+      prod_batch.push_back(NaiveTelemetryRecord{
+          s, t0, svc, lat, kDefaultPayloadBytes, flags, w0, w1});
+      expected ^= ComputeFrameChecksum(FrameChecksumFields{
+          s, t0, svc, lat, kDefaultPayloadBytes, flags, w0, w1});
     }
     for (int i = 0; i < kConsumers; ++i) {
       queues[i]->PushBatch(prod_batch.data(), prod_batch.size());
@@ -268,7 +279,8 @@ void RunMagicMirrorPayload(int64_t total_frames, int32_t payload_bytes,
     consumers.emplace_back([&, i] {
       int64_t cursor = 0;
       while (stats[i].frames_consumed < static_cast<uint64_t>(total_frames)) {
-        cursor = ring->DrainFrames(i, cursor, batch_size, stats[i]);
+        cursor = ring->DrainFrames(ConsumerDrainRequest{i, cursor, batch_size},
+                                   stats[i]);
       }
     });
   }
@@ -278,8 +290,8 @@ void RunMagicMirrorPayload(int64_t total_frames, int32_t payload_bytes,
   int64_t seq = 0;
   while (seq < total_frames) {
     int n = static_cast<int>(std::min<int64_t>(batch_size, total_frames - seq));
-    expected ^=
-        ring->PublishFrameBatch(seq, n, t0, payload_tpl.data(), payload_bytes);
+    expected ^= ring->PublishFrameBatch(
+        FrameBatchPublishSpec{seq, n, t0, payload_tpl.data(), payload_bytes});
     seq += n;
   }
   for (auto& c : consumers) c.join();
@@ -315,19 +327,23 @@ void RunColdStartCurve() {
   std::vector<uint8_t> payload_tpl(32, 0x5A);
   TelemetrySinkStats stats;
 
+  static constexpr int kColdBatchSize = 64;
+  static constexpr int32_t kColdPayloadBytes = 32;
   std::thread consumer([&] {
     int64_t cursor = 0;
     while (stats.frames_consumed < static_cast<uint64_t>(kWindow * kWindows)) {
-      cursor = ring->DrainFrames(0, cursor, 64, stats);
+      cursor = ring->DrainFrames(
+          ConsumerDrainRequest{0, cursor, kColdBatchSize}, stats);
     }
   });
 
   int64_t seq = 0;
   for (int w = 1; w <= kWindows; ++w) {
     int64_t t0 = NowNs();
-    for (int64_t i = 0; i < kWindow; i += 64) {
-      int n = static_cast<int>(std::min<int64_t>(64, kWindow - i));
-      ring->PublishFrameBatch(seq, n, t0, payload_tpl.data(), 32);
+    for (int64_t i = 0; i < kWindow; i += kColdBatchSize) {
+      int n = static_cast<int>(std::min<int64_t>(kColdBatchSize, kWindow - i));
+      ring->PublishFrameBatch(FrameBatchPublishSpec{
+          seq, n, t0, payload_tpl.data(), kColdPayloadBytes});
       seq += n;
     }
     int64_t t1 = NowNs();
@@ -364,7 +380,7 @@ void RunPacedLatency() {
       int64_t cursor = 0;
       while (st.frames_consumed < static_cast<uint64_t>(kTotal)) {
         uint64_t before = st.frames_consumed;
-        cursor = ring->DrainFrames(i, cursor, 1, st);
+        cursor = ring->DrainFrames(ConsumerDrainRequest{i, cursor, 1}, st);
         if (i == 0 && before >= static_cast<uint64_t>(kWarmup) &&
             st.frames_consumed > before) {
           int64_t lat = std::max<int64_t>(1, NowNs() - st.last_timestamp_ns);
@@ -374,13 +390,15 @@ void RunPacedLatency() {
     });
   }
 
+  static constexpr int32_t kPacedPayloadBytes = 32;
   int64_t scheduled = NowNs();
   for (int s = 0; s < kTotal; ++s) {
     scheduled += kIntervalNs;
     while (NowNs() < scheduled) {
       _mm_pause();
     }
-    ring->PublishFrameBatch(s, 1, scheduled, payload_tpl.data(), 32);
+    ring->PublishFrameBatch(FrameBatchPublishSpec{
+        s, 1, scheduled, payload_tpl.data(), kPacedPayloadBytes});
   }
   for (auto& c : consumers) c.join();
 

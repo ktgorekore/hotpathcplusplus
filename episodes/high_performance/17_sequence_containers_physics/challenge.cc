@@ -150,7 +150,11 @@ void RunStory1A(int iters) {
 
   constexpr std::size_t kDepth = 8'192;
   constexpr std::size_t kUnsubs = 512;
-  const auto wl = BuildRuleTableWorkload(kDepth, kUnsubs, 8);
+  const auto wl = BuildRuleTableWorkload(RuleTableWorkloadOptions{
+      .rule_count = kDepth,
+      .num_unsubscribes = kUnsubs,
+      .scan_every = kDefaultRuleScanEvery,
+  });
   PreAgedListUnsubscribeState aged(wl);
 
   std::list<SubscriptionRule> list_lin = aged.prototype_list;
@@ -162,6 +166,7 @@ void RunStory1A(int iters) {
   absl::flat_hash_map<std::uint64_t, std::list<SubscriptionRule>::iterator>
       it_map;
   it_map.reserve(kDepth * 2U);
+  IndexedListRuleTable indexed_list{list_idx, it_map};
   auto [li_ms, li_cs] = MeasureMedianWithSetupMs(
       iters,
       [&] {
@@ -171,7 +176,7 @@ void RunStory1A(int iters) {
           it_map.emplace(it->rule_id, it);
         }
       },
-      [&] { return RunRuleTableStdListIndexed(list_idx, it_map, wl); });
+      [&] { return RunRuleTableStdListIndexed(indexed_list, wl); });
 
   std::vector<SubscriptionRule> vec_ord;
   vec_ord.reserve(kDepth);
@@ -189,6 +194,7 @@ void RunStory1A(int iters) {
   vec_sparse.reserve(kDepth);
   absl::flat_hash_map<std::uint64_t, std::size_t> sparse_map;
   sparse_map.reserve(kDepth * 2U);
+  IndexedVectorRuleTable sparse_table{vec_sparse, sparse_map};
   auto [vsp_ms, vsp_cs] = MeasureMedianWithSetupMs(
       iters,
       [&] {
@@ -198,14 +204,13 @@ void RunStory1A(int iters) {
           sparse_map.emplace(vec_sparse[i].rule_id, i);
         }
       },
-      [&] {
-        return RunRuleTableVectorIndexedSwapPop(vec_sparse, sparse_map, wl);
-      });
+      [&] { return RunRuleTableVectorIndexedSwapPop(sparse_table, wl); });
 
   std::vector<SubscriptionRule> vec_tomb;
   vec_tomb.reserve(kDepth + 256U);
   absl::flat_hash_map<std::uint64_t, std::size_t> pos_map;
   pos_map.reserve(kDepth * 2U);
+  IndexedVectorRuleTable tomb_table{vec_tomb, pos_map};
   auto [vt_ms, vt_cs] = MeasureMedianWithSetupMs(
       iters,
       [&] {
@@ -216,9 +221,7 @@ void RunStory1A(int iters) {
           pos_map.emplace(vec_tomb[i].rule_id, i);
         }
       },
-      [&] {
-        return RunRuleTableVectorTombstoneCompact(vec_tomb, pos_map, wl);
-      });
+      [&] { return RunRuleTableVectorTombstoneCompact(tomb_table, wl); });
 
   const bool ok = (ll_cs == li_cs) && (ll_cs == vo_cs) && (ll_cs == vs_cs) &&
                   (ll_cs == vsp_cs) && (ll_cs == vt_cs);

@@ -89,9 +89,14 @@ TEST(ConcurrentMapsTest, FocusedEnginesPassCrudAndMisses) {
 
 TEST(ConcurrentMapsTest, SingleThreadedReadTraceChecksumsMatchIdentically) {
   constexpr std::size_t kKeys = 4096;
-  const auto traces =
-      BuildPolicyTraces(/*num_threads=*/1, /*ops_per_thread=*/8000, kKeys,
-                        KeySkewMode::kZipfian099, /*write_pct=*/0);
+  constexpr std::size_t kReadOps = 8000;
+  const auto traces = BuildPolicyTraces(PolicyTraceOptions{
+      .num_threads = 1,
+      .ops_per_thread = kReadOps,
+      .num_keys = kKeys,
+      .skew = KeySkewMode::kZipfian099,
+      .write_pct = 0,
+  });
 
   ShardedAbslFlatMap<RoutePolicyKey, RoutePolicyValue, 256> sharded(kKeys);
   TbbConcurrentHashMapAdapter<RoutePolicyKey, RoutePolicyValue> tbb_map(kKeys);
@@ -124,9 +129,14 @@ TEST(ConcurrentMapsTest, SingleThreadedReadTraceChecksumsMatchIdentically) {
 
 TEST(ConcurrentMapsTest, MultiThreadedConnectionChurnMaintainsSafety) {
   constexpr std::size_t kInitKeys = 8192;
-  const auto traces = BuildConnectionChurnTraces(
-      /*num_threads=*/8, /*ops_per_thread=*/5000, kInitKeys,
-      KeySkewMode::kZipfian099);
+  constexpr std::size_t kChurnThreads = 8;
+  constexpr std::size_t kChurnOpsPerThread = 5000;
+  const auto traces = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+      .num_threads = kChurnThreads,
+      .ops_per_thread = kChurnOpsPerThread,
+      .initial_keys = kInitKeys,
+      .skew = KeySkewMode::kZipfian099,
+  });
 
   ShardedAbslFlatMap<std::uint64_t, ConnectionRateState, 256> sharded(
       kInitKeys * 2);
@@ -162,8 +172,13 @@ TEST(ConcurrentMapsTest, ShardPerCoreLocalAndUnroutedMeshCompleteCleanly) {
   }
   EXPECT_EQ(engine.ApproxSize(), kInitKeys);
 
-  const auto traces = BuildConnectionChurnTraces(kCores, 4000, kInitKeys,
-                                                 KeySkewMode::kZipfian099);
+  constexpr std::size_t kMeshOpsPerCore = 4000;
+  const auto traces = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+      .num_threads = kCores,
+      .ops_per_thread = kMeshOpsPerCore,
+      .initial_keys = kInitKeys,
+      .skew = KeySkewMode::kZipfian099,
+  });
   const std::uint64_t cs = engine.RunUnroutedMesh(traces, false);
   (void)cs;
   EXPECT_GT(engine.ApproxSize(), 500U);

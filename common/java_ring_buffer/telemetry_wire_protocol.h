@@ -147,30 +147,86 @@ static_assert(offsetof(TelemetryFrameHeader, latency_us) == 20);
 static_assert(offsetof(TelemetryFrameHeader, payload_length) == 24);
 static_assert(offsetof(TelemetryFrameHeader, flags_and_tag) == 28);
 
+inline constexpr uint64_t kFrameChecksumGoldenRatio = 0x9E3779B97F4A7C15ULL;
+inline constexpr int kFirstPayloadWordRot = 11;
+inline constexpr int kLastPayloadWordRot = 19;
+inline constexpr int kLastSentinelSeqRot = 23;
+inline constexpr uint64_t kFirstPayloadSentinel = 0xA11CE00000000000ULL;
+inline constexpr uint64_t kLastPayloadSentinel = 0xB0B0000000000000ULL;
+inline constexpr int32_t kMinEdgeWordPayloadBytes = 8;
+inline constexpr int64_t kSyntheticServiceMask = 63LL;
+inline constexpr int32_t kSyntheticBaseLatencyUs = 120;
+inline constexpr int64_t kSyntheticLatencyStride = 37LL;
+inline constexpr int64_t kSyntheticLatencyMask = 4095LL;
+inline constexpr int64_t kSyntheticErrorPeriodMask = 127LL;
+inline constexpr int32_t kSyntheticSlowSpanThresholdUs = 3500;
+
+/**
+ * @struct FrameChecksumFields
+ * @brief Cohesive header and sentinel payload words for variable-frame hashing.
+ */
+struct FrameChecksumFields {
+  int64_t sequence = 0;
+  int64_t timestamp_ns = 0;
+  int32_t service_id = 0;
+  int32_t latency_us = 0;
+  int32_t payload_length = 0;
+  int32_t flags_and_tag = 0;
+  uint64_t first_word = 0;
+  uint64_t last_word = 0;
+};
+
+/**
+ * @struct FrameBatchPublishSpec
+ * @brief Cohesive parameters for publishing a contiguous batch of variable
+ *        wire frames into `CppMagicMirrorRing`.
+ */
+struct FrameBatchPublishSpec {
+  int64_t start_seq = 0;
+  int count = 0;
+  int64_t timestamp_ns = 0;
+  const uint8_t* payload_template = nullptr;
+  int32_t payload_length = 0;
+};
+
+/**
+ * @struct ConsumerDrainRequest
+ * @brief Cohesive consumer slot ID, byte cursor, and batch limit for draining.
+ */
+struct ConsumerDrainRequest {
+  int consumer_id = 0;
+  int64_t local_cursor = 0;
+  int max_frames = 0;
+};
+
 /**
  * @brief Computes 8-byte aligned total wire frame size in bytes.
  */
 [[nodiscard]] inline uint32_t AlignedFrameSize(int32_t payload_length) {
-  return static_cast<uint32_t>(sizeof(TelemetryFrameHeader) +
-                               ((payload_length + 7) & ~7));
+  static constexpr int32_t kWordAlignMask = 7;
+  return static_cast<uint32_t>(
+      sizeof(TelemetryFrameHeader) +
+      ((payload_length + kWordAlignMask) & ~kWordAlignMask));
 }
 
 /**
  * @brief Computes deterministic 64-bit checksum matching
  * TelemetryFrameLayout.checksumVariableFrame.
+ * @param fields Cohesive frame header and edge payload words.
+ * @return 64-bit integrity checksum.
  */
 [[nodiscard]] inline uint64_t ComputeFrameChecksum(
-    int64_t sequence, int64_t timestamp_ns, int32_t service_id,
-    int32_t latency_us, int32_t payload_length, int32_t flags_and_tag,
-    uint64_t first_word, uint64_t last_word) {
-  uint64_t h = static_cast<uint64_t>(sequence) * 0x9E3779B97F4A7C15ULL;
-  h ^= static_cast<uint64_t>(timestamp_ns);
-  h ^= (static_cast<uint64_t>(static_cast<uint32_t>(service_id)) << 32) |
-       static_cast<uint32_t>(latency_us);
-  h ^= (static_cast<uint64_t>(static_cast<uint32_t>(payload_length)) << 32) |
-       static_cast<uint32_t>(flags_and_tag);
-  h ^= std::rotl(first_word, 11);
-  h ^= std::rotr(last_word, 19);
+    const FrameChecksumFields& fields) {
+  uint64_t h =
+      static_cast<uint64_t>(fields.sequence) * kFrameChecksumGoldenRatio;
+  h ^= static_cast<uint64_t>(fields.timestamp_ns);
+  h ^= (static_cast<uint64_t>(static_cast<uint32_t>(fields.service_id)) << 32) |
+       static_cast<uint32_t>(fields.latency_us);
+  h ^= (static_cast<uint64_t>(static_cast<uint32_t>(fields.payload_length))
+        << 32) |
+       static_cast<uint32_t>(fields.flags_and_tag);
+  h ^= std::rotl(fields.first_word, kFirstPayloadWordRot);
+  h ^= std::rotr(fields.last_word, kLastPayloadWordRot);
   return h;
 }
 
@@ -296,9 +352,12 @@ class CppMagicMirrorRing {
     return -1;
   }
 
-  uint64_t PublishFrameBatch(int64_t start_seq, int count, int64_t timestamp_ns,
-                             const uint8_t* payload_template,
-                             int32_t payload_length) {
+  uint64_t PublishFrameBatch(const FrameBatchPublishSpec& spec) {
+    const int64_t start_seq = spec.start_seq;
+    const int count = spec.count;
+    const int64_t timestamp_ns = spec.timestamp_ns;
+    const uint8_t* payload_template = spec.payload_template;
+    const int32_t payload_length = spec.payload_length;
     const uint32_t frame_size = AlignedFrameSize(payload_length);
     const int64_t target_end =
         local_producer_cursor_ + static_cast<int64_t>(count) * frame_size;
@@ -318,13 +377,17 @@ class CppMagicMirrorRing {
     for (int i = 0; i < count; ++i) {
       const int64_t seq = start_seq + i;
       const size_t offset = static_cast<size_t>(cursor) & data_mask_;
-      const int32_t service_id = static_cast<int32_t>(seq & 63LL);
+      const int32_t service_id =
+          static_cast<int32_t>(seq & kSyntheticServiceMask);
       const int32_t latency_us =
-          120 + static_cast<int32_t>((seq * 37LL) & 4095LL);
-      const int32_t flags =
-          ((seq & 127LL) == 0)
-              ? static_cast<int32_t>(kFlagError)
-              : (latency_us > 3500 ? static_cast<int32_t>(kFlagSlowSpan) : 0);
+          kSyntheticBaseLatencyUs +
+          static_cast<int32_t>((seq * kSyntheticLatencyStride) &
+                               kSyntheticLatencyMask);
+      const int32_t flags = ((seq & kSyntheticErrorPeriodMask) == 0)
+                                ? static_cast<int32_t>(kFlagError)
+                                : (latency_us > kSyntheticSlowSpanThresholdUs
+                                       ? static_cast<int32_t>(kFlagSlowSpan)
+                                       : 0);
 
       auto* fh = reinterpret_cast<TelemetryFrameHeader*>(data_ + offset);
       fh->sequence = seq;
@@ -342,19 +405,26 @@ class CppMagicMirrorRing {
 
       uint64_t first_word = 0;
       uint64_t last_word = 0;
-      if (payload_length >= 8) {
-        first_word = 0xA11CE00000000000ULL ^
-                     (static_cast<uint64_t>(seq) * 0x9E3779B97F4A7C15ULL);
-        last_word =
-            0xB0B0000000000000ULL ^ std::rotl(static_cast<uint64_t>(seq), 23);
+      if (payload_length >= kMinEdgeWordPayloadBytes) {
+        first_word = kFirstPayloadSentinel ^
+                     (static_cast<uint64_t>(seq) * kFrameChecksumGoldenRatio);
+        last_word = kLastPayloadSentinel ^
+                    std::rotl(static_cast<uint64_t>(seq), kLastSentinelSeqRot);
         std::memcpy(payload_ptr, &first_word, sizeof(uint64_t));
-        std::memcpy(payload_ptr + (payload_length - 8), &last_word,
-                    sizeof(uint64_t));
+        std::memcpy(payload_ptr + (payload_length - kMinEdgeWordPayloadBytes),
+                    &last_word, sizeof(uint64_t));
       }
 
-      batch_checksum ^=
-          ComputeFrameChecksum(seq, timestamp_ns, service_id, latency_us,
-                               payload_length, flags, first_word, last_word);
+      batch_checksum ^= ComputeFrameChecksum(FrameChecksumFields{
+          .sequence = seq,
+          .timestamp_ns = timestamp_ns,
+          .service_id = service_id,
+          .latency_us = latency_us,
+          .payload_length = payload_length,
+          .flags_and_tag = flags,
+          .first_word = first_word,
+          .last_word = last_word,
+      });
       cursor += frame_size;
     }
 
@@ -364,8 +434,10 @@ class CppMagicMirrorRing {
     return batch_checksum;
   }
 
-  int64_t DrainFrames(int consumer_id, int64_t local_cursor, int max_frames,
-                      TelemetrySinkStats& stats) {
+  int64_t DrainFrames(ConsumerDrainRequest request, TelemetrySinkStats& stats) {
+    const int consumer_id = request.consumer_id;
+    const int64_t local_cursor = request.local_cursor;
+    const int max_frames = request.max_frames;
     int64_t commit = header_->commit_cursor.load(std::memory_order_acquire);
     while (local_cursor >= commit) {
       if (header_->shutdown_flag.load(std::memory_order_acquire) != 0) {
@@ -389,16 +461,24 @@ class CppMagicMirrorRing {
 
       uint64_t first_word = 0;
       uint64_t last_word = 0;
-      if (payload_len >= 8) {
+      if (payload_len >= kMinEdgeWordPayloadBytes) {
         const uint8_t* payload_ptr =
             data_ + offset + sizeof(TelemetryFrameHeader);
         std::memcpy(&first_word, payload_ptr, sizeof(uint64_t));
-        std::memcpy(&last_word, payload_ptr + (payload_len - 8),
+        std::memcpy(&last_word,
+                    payload_ptr + (payload_len - kMinEdgeWordPayloadBytes),
                     sizeof(uint64_t));
       }
-      const uint64_t csum = ComputeFrameChecksum(
-          fh->sequence, fh->timestamp_ns, fh->service_id, fh->latency_us,
-          payload_len, fh->flags_and_tag, first_word, last_word);
+      const uint64_t csum = ComputeFrameChecksum(FrameChecksumFields{
+          .sequence = fh->sequence,
+          .timestamp_ns = fh->timestamp_ns,
+          .service_id = fh->service_id,
+          .latency_us = fh->latency_us,
+          .payload_length = payload_len,
+          .flags_and_tag = fh->flags_and_tag,
+          .first_word = first_word,
+          .last_word = last_word,
+      });
 
       stats.frames_consumed++;
       stats.last_timestamp_ns = fh->timestamp_ns;

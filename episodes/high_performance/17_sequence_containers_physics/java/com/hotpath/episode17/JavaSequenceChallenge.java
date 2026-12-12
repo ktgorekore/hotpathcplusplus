@@ -301,9 +301,18 @@ public final class JavaSequenceChallenge {
     long run();
   }
 
+  private record MedianTimingPlan(int warmup, int iters) {}
+
+  private static final MedianTimingPlan STANDARD_TIMING_PLAN = new MedianTimingPlan(2, 5);
+  private static final MedianTimingPlan HEAVY_SHIFT_TIMING_PLAN = new MedianTimingPlan(1, 3);
+  private static final MedianTimingPlan STORY3_TIMING_PLAN = new MedianTimingPlan(6, 5);
+  private static final double NS_PER_MS = 1_000_000.0;
+
   private static long lastChecksum;
 
-  private static double measureMedianMs(int warmup, int iters, Runnable setup, LongKernel fn) {
+  private static double measureMedianMs(MedianTimingPlan plan, Runnable setup, LongKernel fn) {
+    final int warmup = plan.warmup();
+    final int iters = plan.iters();
     for (int i = 0; i < warmup; ++i) {
       setup.run();
       lastChecksum = fn.run();
@@ -316,7 +325,7 @@ public final class JavaSequenceChallenge {
       lastChecksum = fn.run();
       long t1 = System.nanoTime();
       blackhole ^= lastChecksum;
-      samples[i] = (t1 - t0) / 1e6;
+      samples[i] = (t1 - t0) / NS_PER_MS;
     }
     Arrays.sort(samples);
     return samples[iters / 2];
@@ -374,8 +383,7 @@ public final class JavaSequenceChallenge {
 
       double arrMs =
           measureMedianMs(
-              2,
-              5,
+              STANDARD_TIMING_PLAN,
               () -> {},
               () -> {
                 long sum = 0;
@@ -390,8 +398,7 @@ public final class JavaSequenceChallenge {
 
       double listMs =
           measureMedianMs(
-              2,
-              5,
+              STANDARD_TIMING_PLAN,
               () -> {},
               () -> {
                 long sum = 0;
@@ -446,8 +453,7 @@ public final class JavaSequenceChallenge {
     ArrayList<SubscriptionRule> workArr = new ArrayList<>(depth + 256);
     double arrOrdMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {
               workArr.clear();
               for (SubscriptionRule r : initial) {
@@ -481,8 +487,7 @@ public final class JavaSequenceChallenge {
     HashMap<Long, Integer> sparseMap = new HashMap<>(16384);
     double arrSparseMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {
               workArr.clear();
               sparseMap.clear();
@@ -523,8 +528,7 @@ public final class JavaSequenceChallenge {
     HashMap<Long, Integer> posMap = new HashMap<>(16384);
     double arrTombMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {
               workArr.clear();
               posMap.clear();
@@ -570,8 +574,7 @@ public final class JavaSequenceChallenge {
     LinkedList<SubscriptionRule> workList = new LinkedList<>();
     double listLinMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {
               workList.clear();
               for (SubscriptionRule r : initial) {
@@ -635,8 +638,7 @@ public final class JavaSequenceChallenge {
 
     double intrMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {},
             () -> {
               ActiveConnection[] slab = new ActiveConnection[numConnections];
@@ -665,8 +667,7 @@ public final class JavaSequenceChallenge {
 
     double idxArrMs =
         measureMedianMs(
-            1,
-            3,
+            HEAVY_SHIFT_TIMING_PLAN,
             () -> {},
             () -> {
               ActiveConnection[] slab = new ActiveConnection[numConnections];
@@ -717,8 +718,7 @@ public final class JavaSequenceChallenge {
 
     double arrMs =
         measureMedianMs(
-            1,
-            3,
+            HEAVY_SHIFT_TIMING_PLAN,
             () -> {},
             () -> {
               ActiveConnection[] slab = new ActiveConnection[numConnections];
@@ -803,8 +803,7 @@ public final class JavaSequenceChallenge {
 
     double adSingleMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {},
             () -> {
               ArrayDeque<OutboundMessage> q = new ArrayDeque<>(depth);
@@ -825,8 +824,7 @@ public final class JavaSequenceChallenge {
 
     double llSingleMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {},
             () -> {
               LinkedList<OutboundMessage> q = new LinkedList<>();
@@ -847,8 +845,7 @@ public final class JavaSequenceChallenge {
 
     double muxAdMs =
         measureMedianMs(
-            2,
-            5,
+            STANDARD_TIMING_PLAN,
             () -> {},
             () -> {
               ArrayList<ArrayDeque<OutboundMessage>> queues = new ArrayList<>(1024);
@@ -898,8 +895,7 @@ public final class JavaSequenceChallenge {
     // `--story=3` hits identical steady-state performance as full-suite runs.
     double unresMs =
         measureMedianMs(
-            6,
-            5,
+            STORY3_TIMING_PLAN,
             System::gc,
             () -> {
               ArrayList<ClientSession> sessions = new ArrayList<>();
@@ -916,8 +912,7 @@ public final class JavaSequenceChallenge {
 
     double resMs =
         measureMedianMs(
-            6,
-            5,
+            STORY3_TIMING_PLAN,
             System::gc,
             () -> {
               ArrayList<ClientSession> sessions = new ArrayList<>(numSessions);

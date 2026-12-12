@@ -124,20 +124,26 @@ std::uint32_t LookupWithHazardSlot(const std::atomic<PolicyNode*>& bucket_head,
 }
 
 /**
+ * @struct ShardLocalLookupQuery
+ * @brief Core-private partition table view and precomputed key hash/tenant ID.
+ */
+struct ShardLocalLookupQuery {
+  const PolicyNode* local_slots = nullptr;
+  std::size_t mask = 0;
+  std::uint64_t hash = 0;
+  std::uint64_t tenant_id = 0;
+};
+
+/**
  * @brief Path 3: Shard-Per-Core Private Partition Lookup (models ScyllaDB /
  *        Seastar & DragonflyDB when key is routed to its owner core).
  *        Zero atomic fences, zero locks, pure L1/L2 loads.
- * @param local_slots Core-private flat array of `PolicyNode` slots.
- * @param mask Power-of-two table mask (`capacity - 1`).
- * @param hash Precomputed 64-bit hash of the request key.
- * @param tenant_id Target tenant identifier to match.
+ * @param query Core-private table view, power-of-two mask, hash, and tenant ID.
  * @return Matching `rate_limit_rps`, or `0` if absent.
  */
-std::uint32_t LookupShardPerCoreLocal(const PolicyNode* local_slots,
-                                      std::size_t mask, std::uint64_t hash,
-                                      std::uint64_t tenant_id) noexcept {
-  const PolicyNode& slot = local_slots[hash & mask];
-  return (slot.tenant_id == tenant_id) ? slot.rate_limit_rps : 0U;
+std::uint32_t LookupShardPerCoreLocal(ShardLocalLookupQuery query) noexcept {
+  const PolicyNode& slot = query.local_slots[query.hash & query.mask];
+  return (slot.tenant_id == query.tenant_id) ? slot.rate_limit_rps : 0U;
 }
 
 }  // namespace hotpath::episode19::godbolt

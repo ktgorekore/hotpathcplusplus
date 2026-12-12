@@ -505,24 +505,38 @@ class HeapChurnGuard {
 };
 
 /**
- * @brief Reads Linux process resident memory (VmRSS) and high-water mark
- *        (VmHWM) in bytes from `/proc/self/status`.
- * @param rss_bytes Out parameter receiving VmRSS in bytes.
- * @param hwm_bytes Out parameter receiving VmHWM in bytes.
+ * @struct ProcessMemoryBytes
+ * @brief Resident (`VmRSS`) and high-water-mark (`VmHWM`) process memory in
+ *        bytes sampled from `/proc/self/status`.
  */
-inline void ReadProcessMemoryBytes(std::uint64_t& rss_bytes,
-                                   std::uint64_t& hwm_bytes) noexcept {
-  rss_bytes = 0;
-  hwm_bytes = 0;
+struct ProcessMemoryBytes {
+  std::uint64_t rss_bytes = 0;
+  std::uint64_t hwm_bytes = 0;
+};
+
+/**
+ * @brief Reads Linux process resident memory (`VmRSS`) and high-water mark
+ *        (`VmHWM`) in bytes from `/proc/self/status`.
+ * @return Populated `ProcessMemoryBytes` snapshot (zeros on read failure).
+ */
+[[nodiscard]] inline ProcessMemoryBytes ReadProcessMemoryBytes() noexcept {
+  static constexpr std::string_view kVmRssPrefix = "VmRSS:";
+  static constexpr std::string_view kVmHwmPrefix = "VmHWM:";
+  static constexpr std::uint64_t kBytesPerKiB = 1024ULL;
+
+  ProcessMemoryBytes snapshot{};
   std::ifstream in("/proc/self/status");
   std::string line;
   while (std::getline(in, line)) {
-    if (absl::StartsWith(line, "VmRSS:")) {
-      rss_bytes = std::stoull(line.substr(6)) * 1024ULL;
-    } else if (absl::StartsWith(line, "VmHWM:")) {
-      hwm_bytes = std::stoull(line.substr(6)) * 1024ULL;
+    if (absl::StartsWith(line, kVmRssPrefix)) {
+      snapshot.rss_bytes =
+          std::stoull(line.substr(kVmRssPrefix.size())) * kBytesPerKiB;
+    } else if (absl::StartsWith(line, kVmHwmPrefix)) {
+      snapshot.hwm_bytes =
+          std::stoull(line.substr(kVmHwmPrefix.size())) * kBytesPerKiB;
     }
   }
+  return snapshot;
 }
 
 /**

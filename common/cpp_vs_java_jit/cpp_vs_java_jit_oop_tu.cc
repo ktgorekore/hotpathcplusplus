@@ -115,44 +115,47 @@ struct MarketHaltEvent final : Event {
 
 }  // namespace
 
-std::unique_ptr<Event> MakeEventByType(std::uint8_t type_tag,
-                                       std::int64_t price, std::int64_t qty,
-                                       std::uint32_t symbol_id) {
-  switch (type_tag) {
-    case 0:
-      return std::make_unique<LimitOrderEvent>(price, qty, symbol_id, type_tag);
-    case 1:
-      return std::make_unique<CancelOrderEvent>(price, qty, symbol_id,
-                                                type_tag);
-    case 2:
-      return std::make_unique<ModifyOrderEvent>(price, qty, symbol_id,
-                                                type_tag);
-    case 3:
-      return std::make_unique<PeggedOrderEvent>(price, qty, symbol_id,
-                                                type_tag);
+std::unique_ptr<Event> MakeEventByType(EventSpec spec) {
+  switch (spec.type_tag) {
+    case kEventTagLimitOrder:
+      return std::make_unique<LimitOrderEvent>(spec.price, spec.qty,
+                                               spec.symbol_id, spec.type_tag);
+    case kEventTagCancelOrder:
+      return std::make_unique<CancelOrderEvent>(spec.price, spec.qty,
+                                                spec.symbol_id, spec.type_tag);
+    case kEventTagModifyOrder:
+      return std::make_unique<ModifyOrderEvent>(spec.price, spec.qty,
+                                                spec.symbol_id, spec.type_tag);
+    case kEventTagPeggedOrder:
+      return std::make_unique<PeggedOrderEvent>(spec.price, spec.qty,
+                                                spec.symbol_id, spec.type_tag);
     default:
-      return std::make_unique<MarketHaltEvent>(price, qty, symbol_id, type_tag);
+      return std::make_unique<MarketHaltEvent>(spec.price, spec.qty,
+                                               spec.symbol_id, spec.type_tag);
   }
 }
 
-void ConstructEventInPlace(void* arena_slot, std::uint8_t type_tag,
-                           std::int64_t price, std::int64_t qty,
-                           std::uint32_t symbol_id) {
-  switch (type_tag) {
-    case 0:
-      new (arena_slot) LimitOrderEvent(price, qty, symbol_id, type_tag);
+void ConstructEventInPlace(void* arena_slot, EventSpec spec) {
+  switch (spec.type_tag) {
+    case kEventTagLimitOrder:
+      new (arena_slot)
+          LimitOrderEvent(spec.price, spec.qty, spec.symbol_id, spec.type_tag);
       break;
-    case 1:
-      new (arena_slot) CancelOrderEvent(price, qty, symbol_id, type_tag);
+    case kEventTagCancelOrder:
+      new (arena_slot)
+          CancelOrderEvent(spec.price, spec.qty, spec.symbol_id, spec.type_tag);
       break;
-    case 2:
-      new (arena_slot) ModifyOrderEvent(price, qty, symbol_id, type_tag);
+    case kEventTagModifyOrder:
+      new (arena_slot)
+          ModifyOrderEvent(spec.price, spec.qty, spec.symbol_id, spec.type_tag);
       break;
-    case 3:
-      new (arena_slot) PeggedOrderEvent(price, qty, symbol_id, type_tag);
+    case kEventTagPeggedOrder:
+      new (arena_slot)
+          PeggedOrderEvent(spec.price, spec.qty, spec.symbol_id, spec.type_tag);
       break;
     default:
-      new (arena_slot) MarketHaltEvent(price, qty, symbol_id, type_tag);
+      new (arena_slot)
+          MarketHaltEvent(spec.price, spec.qty, spec.symbol_id, spec.type_tag);
       break;
   }
 }

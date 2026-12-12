@@ -310,18 +310,25 @@ public final class JavaMemorySafetyEngine {
     return total;
   }
 
+  private static final int PROBE_CARRY_MIX_MASK = 0xFF;
+  private static final int CHURN_ALLOC_STRIDE_MASK = 7;
+  private static final long CHURN_REPLACED_ID_BASE = 2_000_000L;
+  private static final long CHURN_REPLACED_PRICE_TICKS = 10_500L;
+  private static final int CHURN_REPLACED_QTY = 10;
+  private static final int SYMBOL_MASK = 15;
+
   /**
    * Battle 1B.2: Independent random batch gather with power-of-two bitmask {@code indices[i] &
    * 0xFFFF}.
    *
-   * @param prices Primitive price array.
-   * @param quantities Primitive quantity array.
-   * @param indices Permuted lookup index array.
+   * @param dataset Pre-initialized spatial order dataset.
    * @param mask Power-of-two bitmask ({@code capacity - 1}).
    * @return Total notional value.
    */
-  public static long gatherBatchPrimitiveBitmask(
-      long[] prices, int[] quantities, int[] indices, int mask) {
+  public static long gatherBatchPrimitiveBitmask(SpatialDataset dataset, int mask) {
+    final long[] prices = dataset.prices;
+    final int[] quantities = dataset.quantities;
+    final int[] indices = dataset.randomIdx;
     long total = 0L;
     int n = indices.length;
     for (int i = 0; i < n; i++) {
@@ -351,14 +358,14 @@ public final class JavaMemorySafetyEngine {
   /**
    * Battle 1C: Latency-bound dependent order-book probe chain over primitive arrays.
    *
-   * @param prices Primitive price array.
-   * @param quantities Primitive quantity array.
-   * @param indices Base probe index array.
+   * @param dataset Pre-initialized spatial order dataset.
    * @param mask Power-of-two bitmask.
    * @return Accumulated dependent probe notional.
    */
-  public static long probeDependentPrimitive(
-      long[] prices, int[] quantities, int[] indices, int mask) {
+  public static long probeDependentPrimitive(SpatialDataset dataset, int mask) {
+    final long[] prices = dataset.prices;
+    final int[] quantities = dataset.quantities;
+    final int[] indices = dataset.randomIdx;
     long total = 0L;
     int prevMix = 0;
     int n = indices.length;
@@ -366,7 +373,7 @@ public final class JavaMemorySafetyEngine {
       int idx = (indices[i] ^ prevMix) & mask;
       long notional = prices[idx] * (long) quantities[idx];
       total += notional;
-      prevMix = ((int) notional) & 0xFF;
+      prevMix = ((int) notional) & PROBE_CARRY_MIX_MASK;
     }
     return total;
   }
@@ -392,17 +399,18 @@ public final class JavaMemorySafetyEngine {
 
   /**
    * Battle 3.2: Managed Heap {@code OrderObj[]} lookup with active allocation churn (allocates a
-   * replacement {@code OrderObj} every 64th lookup to model continuous order-book churn under G1GC
-   * / Generational ZGC).
+   * replacement {@code OrderObj} every 8th lookup to model continuous order-book churn under G1GC /
+   * Generational ZGC).
    *
-   * @param originalRefs Original {@code OrderObj} references held by the gateway.
-   * @param liveBook Live order book array receiving replacement allocations.
-   * @param lookupOrder Permuted lookup order.
+   * @param dataset Temporal dataset containing gateway references, live order book, and lookup
+   *     order.
    * @param passIndex Current pass counter for churn rotation.
    * @return Exact uncorrupted notional across the 75% surviving orders.
    */
-  public static long runTemporalManagedHeapLookupWithChurn(
-      OrderObj[] originalRefs, OrderObj[] liveBook, int[] lookupOrder, int passIndex) {
+  public static long runTemporalManagedHeapLookupWithChurn(TemporalDataset dataset, int passIndex) {
+    final OrderObj[] originalRefs = dataset.originalHeapRefs;
+    final OrderObj[] liveBook = dataset.liveHeapBook;
+    final int[] lookupOrder = dataset.lookupOrder;
     long total = 0L;
     int n = lookupOrder.length;
     for (int i = 0; i < n; i++) {
@@ -411,10 +419,15 @@ public final class JavaMemorySafetyEngine {
       if (o.flags == ORDER_FLAG_ACTIVE) {
         total += o.priceTicks * (long) o.quantity;
       }
-      if ((i & 7) == 0) {
+      if ((i & CHURN_ALLOC_STRIDE_MASK) == 0) {
         int churnSlot = (pos + passIndex) & DEFAULT_BOOK_MASK;
         liveBook[churnSlot] =
-            new OrderObj(2_000_000L + i, 10_500L, 10, churnSlot & 15, ORDER_FLAG_ACTIVE);
+            new OrderObj(
+                CHURN_REPLACED_ID_BASE + i,
+                CHURN_REPLACED_PRICE_TICKS,
+                CHURN_REPLACED_QTY,
+                churnSlot & SYMBOL_MASK,
+                ORDER_FLAG_ACTIVE);
       }
     }
     return total;

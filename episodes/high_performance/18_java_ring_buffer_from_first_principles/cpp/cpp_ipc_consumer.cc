@@ -68,8 +68,10 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now();
   int64_t byte_cursor = 0;
   while (true) {
-    int64_t next_cursor =
-        ring->DrainFrames(slot_id, byte_cursor, batch_size, stats);
+    int64_t next_cursor = ring->DrainFrames(
+        hotpath::episode18::ConsumerDrainRequest{slot_id, byte_cursor,
+                                                 batch_size},
+        stats);
     if (next_cursor == byte_cursor && ring->IsShutdown() &&
         byte_cursor >= ring->CommitCursor()) {
       break;

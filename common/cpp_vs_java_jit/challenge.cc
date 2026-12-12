@@ -61,23 +61,33 @@ void RunBattle1Suite() {
     const auto p = static_cast<std::int64_t>(100 + (i & 63));
     const auto q = static_cast<std::int64_t>(10 + (i & 15));
 
-    mono_ring[i] = MakeEventByType(mono_tags[i], p, q, 42);
-    bimodal_ring[i] =
-        MakeEventByType(static_cast<std::uint8_t>(i & 1), p, q, 42);
-    mega_ring[i] = MakeEventByType(mega_tags[i], p, q, 42);
-    flat_mono[i] = FlatEvent{p, q, 42, mono_tags[i]};
-    flat_mega[i] = FlatEvent{p, q, 42, mega_tags[i]};
+    static constexpr std::uint32_t kDefaultSymbolId = 42;
+    mono_ring[i] =
+        MakeEventByType(EventSpec{mono_tags[i], p, q, kDefaultSymbolId});
+    bimodal_ring[i] = MakeEventByType(
+        EventSpec{static_cast<std::uint8_t>(i & 1), p, q, kDefaultSymbolId});
+    mega_ring[i] =
+        MakeEventByType(EventSpec{mega_tags[i], p, q, kDefaultSymbolId});
+    flat_mono[i] = FlatEvent{p, q, kDefaultSymbolId, mono_tags[i]};
+    flat_mega[i] = FlatEvent{p, q, kDefaultSymbolId, mega_tags[i]};
   }
 
   // 1. Naive OOP C++ (Monomorphic 99.9% & Megamorphic 20%x5)
   for (int mode = 0; mode < 2; ++mode) {
+    static constexpr std::uint32_t kDefaultSymbolId = 42;
+    static constexpr std::int64_t kBasePriceTicks = 100;
+    static constexpr std::int64_t kBaseQtyLots = 10;
     const auto& tags = (mode == 0) ? mono_tags : mega_tags;
     std::int64_t acc = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < kMeasureOps; ++i) {
       const std::uint8_t tag = tags[i & (kBattle1BatchSize - 1)];
-      auto ev = MakeEventByType(tag, static_cast<std::int64_t>(100 + (i & 63)),
-                                static_cast<std::int64_t>(10 + (i & 15)), 42);
+      auto ev = MakeEventByType(EventSpec{
+          .type_tag = tag,
+          .price = kBasePriceTicks + static_cast<std::int64_t>(i & 63),
+          .qty = kBaseQtyLots + static_cast<std::int64_t>(i & 15),
+          .symbol_id = kDefaultSymbolId,
+      });
       auto res = ev->ProcessHeapAlloc();
       acc += res->notional - res->fee_ticks;
     }

@@ -49,13 +49,12 @@ absl::Status ErrnoToStatus(const std::string& msg) {
 }
 }  // namespace
 
-MemoryMap::MemoryMap(std::string name, int fd, void* addr, size_t size,
-                     bool is_mirrored)
-    : name_(std::move(name)),
-      fd_(fd),
-      addr_(addr),
-      size_(size),
-      is_mirrored_(is_mirrored) {}
+MemoryMap::MemoryMap(OwnedMappingSpec spec)
+    : name_(std::move(spec.name)),
+      fd_(spec.fd),
+      addr_(spec.addr),
+      size_(spec.size),
+      is_mirrored_(spec.is_mirrored) {}
 
 MemoryMap::~MemoryMap() {
   if (addr_ != MAP_FAILED && addr_ != nullptr) {
@@ -105,10 +104,18 @@ MemoryMap& MemoryMap::operator=(MemoryMap&& other) noexcept {
 }
 
 namespace {
-absl::StatusOr<void*> DoMap(int fd, size_t size, int prot,
-                            bool use_magic_mirror) {
-  if (!use_magic_mirror) {
-    void* addr = mmap(nullptr, size, prot, MAP_SHARED, fd, 0);
+constexpr mode_t kShmDefaultMode = 0666;
+
+struct MapRequest {
+  int fd = -1;
+  size_t size = 0;
+  int prot = 0;
+  bool use_magic_mirror = false;
+};
+
+absl::StatusOr<void*> DoMap(const MapRequest& req) {
+  if (!req.use_magic_mirror) {
+    void* addr = mmap(nullptr, req.size, req.prot, MAP_SHARED, req.fd, 0);
     if (addr == MAP_FAILED) {
       return ErrnoToStatus("mmap failed");
     }
@@ -119,7 +126,7 @@ absl::StatusOr<void*> DoMap(int fd, size_t size, int prot,
   // 1. Find a contiguous virtual address space of size 2 * size.
   // We do this by mapping 2 * size bytes with PROT_NONE and MAP_PRIVATE |
   // MAP_ANONYMOUS.
-  size_t total_size = 2 * size;
+  size_t total_size = 2 * req.size;
   void* base_addr =
       mmap(nullptr, total_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (base_addr == MAP_FAILED) {
@@ -127,15 +134,17 @@ absl::StatusOr<void*> DoMap(int fd, size_t size, int prot,
   }
 
   // 2. Map the first half.
-  void* first_half = mmap(base_addr, size, prot, MAP_SHARED | MAP_FIXED, fd, 0);
+  void* first_half =
+      mmap(base_addr, req.size, req.prot, MAP_SHARED | MAP_FIXED, req.fd, 0);
   if (first_half == MAP_FAILED) {
     munmap(base_addr, total_size);
     return ErrnoToStatus("mmap for first half of magic mirror failed");
   }
 
   // 3. Map the second half to the same file offset 0.
-  void* second_half = mmap(static_cast<uint8_t*>(base_addr) + size, size, prot,
-                           MAP_SHARED | MAP_FIXED, fd, 0);
+  void* second_half =
+      mmap(static_cast<uint8_t*>(base_addr) + req.size, req.size, req.prot,
+           MAP_SHARED | MAP_FIXED, req.fd, 0);
   if (second_half == MAP_FAILED) {
     munmap(base_addr, total_size);
     return ErrnoToStatus("mmap for second half of magic mirror failed");
@@ -161,7 +170,7 @@ absl::StatusOr<MemoryMap> MemoryMap::Create(const std::string& name,
   }
 
   // O_CREAT | O_EXCL ensures we create it new. O_RDWR for resizing.
-  int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0666);
+  int fd = shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR, kShmDefaultMode);
   if (fd == -1) {
     return ErrnoToStatus("shm_open failed in Create");
   }
@@ -173,41 +182,61 @@ absl::StatusOr<MemoryMap> MemoryMap::Create(const std::string& name,
     return ErrnoToStatus("ftruncate failed");
   }
 
-  auto map_res = DoMap(fd, size, PROT_READ | PROT_WRITE, use_magic_mirror);
+  auto map_res = DoMap(MapRequest{
+      .fd = fd,
+      .size = size,
+      .prot = PROT_READ | PROT_WRITE,
+      .use_magic_mirror = use_magic_mirror,
+  });
   if (!map_res.ok()) {
     close(fd);
     shm_unlink(name.c_str());
     return map_res.status();
   }
 
-  return MemoryMap(name, fd, *map_res, size, use_magic_mirror);
+  return MemoryMap(OwnedMappingSpec{
+      .name = name,
+      .fd = fd,
+      .addr = *map_res,
+      .size = size,
+      .is_mirrored = use_magic_mirror,
+  });
 }
 
-absl::StatusOr<MemoryMap> MemoryMap::Open(const std::string& name, size_t size,
-                                          bool readonly,
-                                          bool use_magic_mirror) {
+absl::StatusOr<MemoryMap> MemoryMap::Open(const OpenOptions& options) {
   // Size must be page-aligned for magic mirror.
   const long page_size = sysconf(_SC_PAGESIZE);
-  if (use_magic_mirror && (size % page_size != 0)) {
+  if (options.use_magic_mirror && (options.size % page_size != 0)) {
     return absl::InvalidArgumentError(
         absl::StrCat("Size for magic mirror must be page-aligned (", page_size,
-                     " bytes). Requested: ", size));
+                     " bytes). Requested: ", options.size));
   }
 
-  int flags = readonly ? O_RDONLY : O_RDWR;
-  int fd = shm_open(name.c_str(), flags, 0666);
+  int flags = options.readonly ? O_RDONLY : O_RDWR;
+  int fd = shm_open(options.name.c_str(), flags, kShmDefaultMode);
   if (fd == -1) {
     return ErrnoToStatus("shm_open failed in Open");
   }
 
-  int prot = readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
-  auto map_res = DoMap(fd, size, prot, use_magic_mirror);
+  int prot = options.readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+  auto map_res = DoMap(MapRequest{
+      .fd = fd,
+      .size = options.size,
+      .prot = prot,
+      .use_magic_mirror = options.use_magic_mirror,
+  });
   if (!map_res.ok()) {
     close(fd);
     return map_res.status();
   }
 
-  return MemoryMap(name, fd, *map_res, size, use_magic_mirror);
+  return MemoryMap(OwnedMappingSpec{
+      .name = options.name,
+      .fd = fd,
+      .addr = *map_res,
+      .size = options.size,
+      .is_mirrored = options.use_magic_mirror,
+  });
 }
 
 absl::StatusOr<MemoryMap> MemoryMap::CreateOrOpen(const std::string& name,
@@ -219,7 +248,12 @@ absl::StatusOr<MemoryMap> MemoryMap::CreateOrOpen(const std::string& name,
   }
   // If it failed because it exists, try Open
   if (absl::IsAlreadyExists(create_res.status())) {
-    return Open(name, size, false, use_magic_mirror);
+    return Open(OpenOptions{
+        .name = name,
+        .size = size,
+        .readonly = false,
+        .use_magic_mirror = use_magic_mirror,
+    });
   }
   return create_res.status();
 }

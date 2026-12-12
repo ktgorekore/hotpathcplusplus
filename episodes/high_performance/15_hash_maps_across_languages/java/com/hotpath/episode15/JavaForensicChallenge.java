@@ -30,12 +30,20 @@ public final class JavaForensicChallenge {
 
   private JavaForensicChallenge() {}
 
-  private static void printRow(String label, double totalMs, long totalOps, long checksum) {
-    double nsPerOp = (totalMs * 1_000_000.0) / totalOps;
-    double mops = totalOps / (totalMs * 1_000.0);
+  private static final double NS_PER_MS = 1_000_000.0;
+  private static final double MILLION_OPS_PER_MS_SCALE = 1_000.0;
+
+  private record LookupRowSummary(String label, double totalMs, long totalOps, long checksum) {}
+
+  private record SweepRowSummary(
+      String label, double totalMs, int sweeps, int liveEntries, long checksum) {}
+
+  private static void printRow(LookupRowSummary row) {
+    double nsPerOp = (row.totalMs() * NS_PER_MS) / row.totalOps();
+    double mops = row.totalOps() / (row.totalMs() * MILLION_OPS_PER_MS_SCALE);
     System.out.printf(
         "%-42s | %8.2f ns/op | %7.2f M ops/s | checksum=0x%s%n",
-        label, nsPerOp, mops, Long.toHexString(checksum));
+        row.label(), nsPerOp, mops, Long.toHexString(row.checksum()));
   }
 
   private static void runL1Jdk(int iters) {
@@ -52,10 +60,14 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupJdkPacked(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printRow(
-        "Java 21 HashMap<Long,Long> (L1 1K 80/20)", ms, (long) iters * ds.queries8020.length, sink);
+        new LookupRowSummary(
+            "Java 21 HashMap<Long,Long> (L1 1K 80/20)",
+            ms,
+            (long) iters * ds.queries8020.length,
+            sink));
   }
 
   private static void runL1Fastutil(int iters) {
@@ -72,10 +84,14 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupFastutilPacked(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printRow(
-        "Java 21 fastutil Long2Long (L1 1K 80/20)", ms, (long) iters * ds.queries8020.length, sink);
+        new LookupRowSummary(
+            "Java 21 fastutil Long2Long (L1 1K 80/20)",
+            ms,
+            (long) iters * ds.queries8020.length,
+            sink));
   }
 
   private static void runAgedJdk(int iters, boolean missOnly) {
@@ -92,13 +108,13 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupJdkPacked(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     String label =
         missOnly
             ? "Java 21 HashMap<Long,Long> (Aged 2M Miss)"
             : "Java 21 HashMap<Long,Long> (Aged 2M 80/20)";
-    printRow(label, ms, (long) iters * volatileQueries.length, sink);
+    printRow(new LookupRowSummary(label, ms, (long) iters * volatileQueries.length, sink));
   }
 
   private static void runAgedFastutil(int iters, boolean missOnly) {
@@ -115,13 +131,13 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupFastutilPacked(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     String label =
         missOnly
             ? "Java 21 fastutil Long2Long (Aged 2M Miss)"
             : "Java 21 fastutil Long2Long (Aged 2M 80/20)";
-    printRow(label, ms, (long) iters * volatileQueries.length, sink);
+    printRow(new LookupRowSummary(label, ms, (long) iters * volatileQueries.length, sink));
   }
 
   private static void runAgedSessionJdk(int iters) {
@@ -138,10 +154,14 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupJdkSession(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printRow(
-        "Java 21 HashMap<Long,Session> (Aged 24B)", ms, (long) iters * ds.queries8020.length, sink);
+        new LookupRowSummary(
+            "Java 21 HashMap<Long,Session> (Aged 24B)",
+            ms,
+            (long) iters * ds.queries8020.length,
+            sink));
   }
 
   private static void runAgedSessionFastutil(int iters) {
@@ -158,21 +178,24 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.lookupFastutilSession(map, volatileQueries);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printRow(
-        "Java 21 fastutil Long2Object (Aged 24B)", ms, (long) iters * ds.queries8020.length, sink);
+        new LookupRowSummary(
+            "Java 21 fastutil Long2Object (Aged 24B)",
+            ms,
+            (long) iters * ds.queries8020.length,
+            sink));
   }
 
-  private static void printSweepRow(
-      String label, double totalMs, int sweeps, int liveEntries, long checksum) {
-    double msPerSweep = totalMs / sweeps;
-    long totalLive = (long) sweeps * liveEntries;
-    double nsPerLive = (totalMs * 1_000_000.0) / totalLive;
-    double mops = totalLive / (totalMs * 1_000.0);
+  private static void printSweepRow(SweepRowSummary row) {
+    double msPerSweep = row.totalMs() / row.sweeps();
+    long totalLive = (long) row.sweeps() * row.liveEntries();
+    double nsPerLive = (row.totalMs() * NS_PER_MS) / totalLive;
+    double mops = totalLive / (row.totalMs() * MILLION_OPS_PER_MS_SCALE);
     System.out.printf(
         "%-42s | %6.2f ms/swp | %6.2f ns/live | %7.2f M/s | checksum=0x%s%n",
-        label, msPerSweep, nsPerLive, mops, Long.toHexString(checksum));
+        row.label(), msPerSweep, nsPerLive, mops, Long.toHexString(row.checksum()));
   }
 
   private static void runIterJdk(int iters, boolean sparse) {
@@ -190,16 +213,17 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.iterJdkPacked(map);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printSweepRow(
-        sparse
-            ? "Java 21 HashMap<Long,Long> (Sparse 200K)"
-            : "Java 21 HashMap<Long,Long> (Iter 2M Full)",
-        ms,
-        iters,
-        live,
-        sink);
+        new SweepRowSummary(
+            sparse
+                ? "Java 21 HashMap<Long,Long> (Sparse 200K)"
+                : "Java 21 HashMap<Long,Long> (Iter 2M Full)",
+            ms,
+            iters,
+            live,
+            sink));
   }
 
   private static void runIterFastutil(int iters, boolean sparse) {
@@ -217,16 +241,17 @@ public final class JavaForensicChallenge {
     for (int i = 0; i < iters; i++) {
       sink += HashMapForensicEngine.iterFastutilPacked(map);
     }
-    double ms = (System.nanoTime() - t0) / 1e6;
+    double ms = (System.nanoTime() - t0) / NS_PER_MS;
     globalSink = sink;
     printSweepRow(
-        sparse
-            ? "Java 21 fastutil Long2Long (Sparse 200K)"
-            : "Java 21 fastutil Long2Long (Iter 2M Full)",
-        ms,
-        iters,
-        live,
-        sink);
+        new SweepRowSummary(
+            sparse
+                ? "Java 21 fastutil Long2Long (Sparse 200K)"
+                : "Java 21 fastutil Long2Long (Iter 2M Full)",
+            ms,
+            iters,
+            live,
+            sink));
   }
 
   private static void runBattle2Rss() {

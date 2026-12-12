@@ -56,20 +56,28 @@ TEST(CppMagicMirrorRingTest,
   std::vector<uint8_t> tpl(kPayload, 0x5A);
   std::vector<TelemetrySinkStats> stats(kConsumers);
   std::vector<std::thread> threads;
+  static constexpr int kBatchSize = 16;
+  static constexpr int64_t kFixedTimestampNs = 123456789LL;
   for (int i = 0; i < kConsumers; ++i) {
     threads.emplace_back([&, i] {
       int64_t cursor = 0;
       while (stats[i].frames_consumed < static_cast<uint64_t>(kFrames)) {
-        cursor = ring->DrainFrames(i, cursor, 16, stats[i]);
+        cursor = ring->DrainFrames(ConsumerDrainRequest{i, cursor, kBatchSize},
+                                   stats[i]);
       }
     });
   }
 
   uint64_t expected = 0;
-  for (int64_t seq = 0; seq < kFrames; seq += 16) {
-    int n = static_cast<int>(std::min<int64_t>(16, kFrames - seq));
-    expected ^=
-        ring->PublishFrameBatch(seq, n, 123456789LL, tpl.data(), kPayload);
+  for (int64_t seq = 0; seq < kFrames; seq += kBatchSize) {
+    int n = static_cast<int>(std::min<int64_t>(kBatchSize, kFrames - seq));
+    expected ^= ring->PublishFrameBatch(FrameBatchPublishSpec{
+        .start_seq = seq,
+        .count = n,
+        .timestamp_ns = kFixedTimestampNs,
+        .payload_template = tpl.data(),
+        .payload_length = kPayload,
+    });
   }
   for (auto& t : threads) t.join();
 

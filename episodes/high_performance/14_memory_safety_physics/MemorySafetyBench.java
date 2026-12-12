@@ -285,18 +285,25 @@ public final class MemorySafetyBench {
     return total;
   }
 
+  /** Cohesive temporal order-book state for managed-heap churn runs. */
+  public record ManagedTemporalState(
+      OrderObj[] originalRefs, OrderObj[] liveBook, int[] lookupOrder) {}
+
+  private record BenchRowSummary(
+      String label, double elapsedNs, int iters, int count, long checksum) {}
+
   /**
    * Evaluates temporal safety lookups on managed heap {@link OrderObj} references under active
    * allocation churn.
    *
-   * @param originalRefs original order references held by the gateway
-   * @param liveBook live order book array receiving replacement allocations
-   * @param lookupOrder permuted lookup order
+   * @param state gateway order references, live order book, and lookup order
    * @param pass current pass index for churn slot rotation
    * @return accumulated notional of surviving orders
    */
-  public static long runTemporalManagedHeapWithChurn(
-      OrderObj[] originalRefs, OrderObj[] liveBook, int[] lookupOrder, int pass) {
+  public static long runTemporalManagedHeapWithChurn(ManagedTemporalState state, int pass) {
+    final OrderObj[] originalRefs = state.originalRefs();
+    final OrderObj[] liveBook = state.liveBook();
+    final int[] lookupOrder = state.lookupOrder();
     long total = 0L;
     int n = lookupOrder.length;
     for (int i = 0; i < n; i++) {
@@ -313,13 +320,12 @@ public final class MemorySafetyBench {
     return total;
   }
 
-  private static void printRow(
-      String label, double elapsedNs, int iters, int count, long checksum) {
-    double usPerPass = (elapsedNs / (double) iters) / 1000.0;
-    double nsPerOrder = elapsedNs / ((double) iters * count);
+  private static void printRow(BenchRowSummary row) {
+    double usPerPass = (row.elapsedNs() / (double) row.iters()) / 1000.0;
+    double nsPerOrder = row.elapsedNs() / ((double) row.iters() * row.count());
     System.out.printf(
         "  %-46s | %8.2f us/pass | %6.3f ns/order | sum=%d%n",
-        label, usPerPass, nsPerOrder, checksum);
+        row.label(), usPerPass, nsPerOrder, row.checksum());
   }
 
   /**
@@ -378,11 +384,12 @@ public final class MemorySafetyBench {
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive long[] Scan (C2 Range Check Hoisted)",
-          (double) (t1 - t0),
-          iters,
-          BOOK_CAPACITY,
-          acc1);
+          new BenchRowSummary(
+              "1. Primitive long[] Scan (C2 Range Check Hoisted)",
+              (double) (t1 - t0),
+              iters,
+              BOOK_CAPACITY,
+              acc1));
 
       long acc2 = 0L;
       long t2 = System.nanoTime();
@@ -392,11 +399,12 @@ public final class MemorySafetyBench {
       long t3 = System.nanoTime();
       blackhole ^= acc2;
       printRow(
-          "2. OrderObj[] Reference Scan (Pointer Chasing)",
-          (double) (t3 - t2),
-          iters,
-          BOOK_CAPACITY,
-          acc2);
+          new BenchRowSummary(
+              "2. OrderObj[] Reference Scan (Pointer Chasing)",
+              (double) (t3 - t2),
+              iters,
+              BOOK_CAPACITY,
+              acc2));
     }
 
     if ("all".equals(mode) || "spatial_rand".equals(mode)) {
@@ -419,11 +427,12 @@ public final class MemorySafetyBench {
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive long[idx] Gather (Mandatory Check)",
-          (double) (t1 - t0),
-          iters,
-          BOOK_CAPACITY,
-          acc1);
+          new BenchRowSummary(
+              "1. Primitive long[idx] Gather (Mandatory Check)",
+              (double) (t1 - t0),
+              iters,
+              BOOK_CAPACITY,
+              acc1));
 
       long acc2 = 0L;
       long t2 = System.nanoTime();
@@ -433,11 +442,12 @@ public final class MemorySafetyBench {
       long t3 = System.nanoTime();
       blackhole ^= acc2;
       printRow(
-          "2. Primitive long[idx & 0xFFFF] (Bitmask Safe)",
-          (double) (t3 - t2),
-          iters,
-          BOOK_CAPACITY,
-          acc2);
+          new BenchRowSummary(
+              "2. Primitive long[idx & 0xFFFF] (Bitmask Safe)",
+              (double) (t3 - t2),
+              iters,
+              BOOK_CAPACITY,
+              acc2));
 
       long acc3 = 0L;
       long t4 = System.nanoTime();
@@ -447,11 +457,12 @@ public final class MemorySafetyBench {
       long t5 = System.nanoTime();
       blackhole ^= acc3;
       printRow(
-          "3. OrderObj[idx] Gather (Bounds + Ptr Chase)",
-          (double) (t5 - t4),
-          iters,
-          BOOK_CAPACITY,
-          acc3);
+          new BenchRowSummary(
+              "3. OrderObj[idx] Gather (Bounds + Ptr Chase)",
+              (double) (t5 - t4),
+              iters,
+              BOOK_CAPACITY,
+              acc3));
     }
 
     if ("all".equals(mode) || "spatial_dep".equals(mode)) {
@@ -469,11 +480,12 @@ public final class MemorySafetyBench {
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive Dependent Probe (C2 Bounds Check)",
-          (double) (t1 - t0),
-          iters,
-          BOOK_CAPACITY,
-          acc1);
+          new BenchRowSummary(
+              "1. Primitive Dependent Probe (C2 Bounds Check)",
+              (double) (t1 - t0),
+              iters,
+              BOOK_CAPACITY,
+              acc1));
     }
 
     if ("all".equals(mode) || "temporal".equals(mode)) {
@@ -524,14 +536,17 @@ public final class MemorySafetyBench {
       long t1 = System.nanoTime();
       blackhole ^= accSlab;
       printRow(
-          "1. Zero-GC Primitive Generational Slab (Safe)",
-          (double) (t1 - t0),
-          iters,
-          BOOK_CAPACITY,
-          accSlab);
+          new BenchRowSummary(
+              "1. Zero-GC Primitive Generational Slab (Safe)",
+              (double) (t1 - t0),
+              iters,
+              BOOK_CAPACITY,
+              accSlab));
 
+      ManagedTemporalState temporalState =
+          new ManagedTemporalState(origRefs, liveBook, lookupOrder);
       for (int w = 0; w < 200; w++) {
-        blackhole ^= runTemporalManagedHeapWithChurn(origRefs, liveBook, lookupOrder, w);
+        blackhole ^= runTemporalManagedHeapWithChurn(temporalState, w);
       }
       long gcCountBefore =
           gcBeans.stream().mapToLong(GarbageCollectorMXBean::getCollectionCount).sum();
@@ -540,7 +555,7 @@ public final class MemorySafetyBench {
       long accHeap = 0L;
       long t2 = System.nanoTime();
       for (int r = 0; r < iters; r++) {
-        accHeap += runTemporalManagedHeapWithChurn(origRefs, liveBook, lookupOrder, r);
+        accHeap += runTemporalManagedHeapWithChurn(temporalState, r);
       }
       long t3 = System.nanoTime();
       long gcCountAfter =
@@ -549,11 +564,12 @@ public final class MemorySafetyBench {
           gcBeans.stream().mapToLong(GarbageCollectorMXBean::getCollectionTime).sum();
       blackhole ^= accHeap;
       printRow(
-          "2. Managed Heap OrderObj[] + Allocation Churn",
-          (double) (t3 - t2),
-          iters,
-          BOOK_CAPACITY,
-          accHeap);
+          new BenchRowSummary(
+              "2. Managed Heap OrderObj[] + Allocation Churn",
+              (double) (t3 - t2),
+              iters,
+              BOOK_CAPACITY,
+              accHeap));
       System.out.printf(
           "     -> GC Collections Delta: %d | GC Time Delta: %d ms | Zero UAF / ABA=0%n",
           gcCountAfter - gcCountBefore, gcTimeAfter - gcTimeBefore);

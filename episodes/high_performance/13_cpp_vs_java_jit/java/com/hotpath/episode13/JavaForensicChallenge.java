@@ -137,12 +137,7 @@ public final class JavaForensicChallenge {
 
     if (onlyVariant.equals("all") || onlyVariant.equals("soa")) {
       OrderBookLayouts.PrimitiveSoABook soaBook = new OrderBookLayouts.PrimitiveSoABook(orderCount);
-      benchBattle2SoA(
-          "3. Java Flat Primitive Arrays (long[] SoA Layout)",
-          soaBook.prices(),
-          soaBook.qtys(),
-          soaBook.masks(),
-          soaBook.size());
+      benchBattle2SoA("3. Java Flat Primitive Arrays (long[] SoA Layout)", soaBook);
     }
   }
 
@@ -162,19 +157,18 @@ public final class JavaForensicChallenge {
         String.format("  %-55s : %7.3f ms / scan (%5.2f ns/order)", label, msPerPass, nsPerOrder));
   }
 
-  private static void benchBattle2SoA(
-      String label, long[] prices, long[] qtys, long[] masks, int n) {
+  private static void benchBattle2SoA(String label, OrderBookLayouts.PrimitiveSoABook soaBook) {
     for (int w = 0; w < 15; w++) {
-      blackhole ^= OrderBookLayouts.scanPrimitiveSoA(prices, qtys, masks, n);
+      blackhole ^= OrderBookLayouts.scanPrimitiveSoA(soaBook);
     }
     final int passes = 40;
     long t0 = System.nanoTime();
     for (int p = 0; p < passes; p++) {
-      blackhole ^= OrderBookLayouts.scanPrimitiveSoA(prices, qtys, masks, n);
+      blackhole ^= OrderBookLayouts.scanPrimitiveSoA(soaBook);
     }
     long t1 = System.nanoTime();
     double msPerPass = ((double) (t1 - t0) / passes) / 1_000_000.0;
-    double nsPerOrder = ((double) (t1 - t0) / passes) / n;
+    double nsPerOrder = ((double) (t1 - t0) / passes) / soaBook.size();
     tableLogger.info(
         String.format("  %-55s : %7.3f ms / scan (%5.2f ns/order)", label, msPerPass, nsPerOrder));
   }

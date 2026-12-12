@@ -56,16 +56,15 @@ TEST(HashMapsAcrossLanguagesTest, SessionStateLookupParity) {
 
 TEST(HashMapsAcrossLanguagesTest, PrimeMultiplesTriggerBucketZeroHashDos) {
   constexpr std::size_t kDosCount = 4'096;
-  std::uint64_t prime = 0;
-  const std::vector<std::uint64_t> keys =
-      BuildLibstdcxxHashDosKeys(kDosCount, prime);
-  ASSERT_GT(prime, kDosCount);
+  const HashDosKeySet dos = BuildLibstdcxxHashDosKeys(kDosCount);
+  ASSERT_GT(dos.discovered_prime, kDosCount);
 
   std::unordered_map<std::uint64_t, std::uint64_t> target;
   target.reserve(kDosCount);
-  ASSERT_EQ(static_cast<std::uint64_t>(target.bucket_count()), prime);
+  ASSERT_EQ(static_cast<std::uint64_t>(target.bucket_count()),
+            dos.discovered_prime);
   for (std::size_t i = 0; i < kDosCount; ++i) {
-    target.emplace(keys[i], static_cast<std::uint64_t>(i));
+    target.emplace(dos.keys[i], static_cast<std::uint64_t>(i));
   }
   EXPECT_EQ(target.bucket_size(0), kDosCount);
 }

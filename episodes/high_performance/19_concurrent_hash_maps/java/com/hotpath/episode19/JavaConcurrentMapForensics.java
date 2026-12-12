@@ -368,19 +368,57 @@ public final class JavaConcurrentMapForensics {
     }
   }
 
+  /** Default control-plane refresh write percentage for Workflow 1. */
+  public static final int DEFAULT_POLICY_WRITE_PCT = 5;
+
+  private static final double DEFAULT_ZIPF_THETA = 0.99;
+  private static final int PERCENT_SCALE = 100;
+  private static final int POLICY_MISS_PCT = 20;
+  private static final int HOT_ROUTE_READ_DIVISOR = 4;
+  private static final int BASE_REFRESH_RPS = 500;
+  private static final int REFRESH_RPS_MODULUS = 4000;
+  private static final int CHURN_READ_THRESHOLD_PCT = 40;
+  private static final int CHURN_READ_PLUS_UPDATE_PCT = 50;
+  private static final int CHURN_UPSERT_THRESHOLD_PCT = 75;
+  private static final long POLICY_THREAD_SEED_STRIDE = 0x9E3779B97F4A7C15L;
+  private static final long CONN_THREAD_SEED_STRIDE = 0xBF58476D1CE4E5B9L;
+
   /**
-   * Pre-generates Workflow 1 route policy cache traces matching C++20 {@code BuildPolicyTraces}.
+   * Cohesive trace generation configuration for Workflow 1 route policy caches.
    *
    * @param numThreads worker thread count
    * @param opsPerThread operations per thread
    * @param numKeys active policy population size
    * @param skew key distribution regime
    * @param writePct write percentage ({@code 0..100})
+   */
+  public record PolicyTraceOptions(
+      int numThreads, int opsPerThread, int numKeys, SkewMode skew, int writePct) {}
+
+  /**
+   * Cohesive trace generation configuration for Workflow 2 connection churn tables.
+   *
+   * @param numThreads worker thread count
+   * @param opsPerThread operations per thread
+   * @param initialKeys initial active connection count
+   * @param skew key distribution regime
+   */
+  public record ConnectionTraceOptions(
+      int numThreads, int opsPerThread, int initialKeys, SkewMode skew) {}
+
+  /**
+   * Pre-generates Workflow 1 route policy cache traces matching C++20 {@code BuildPolicyTraces}.
+   *
+   * @param options trace generation configuration
    * @return per-thread trace array
    */
-  public static PolicyThreadTrace[] buildPolicyTraces(
-      int numThreads, int opsPerThread, int numKeys, SkewMode skew, int writePct) {
-    YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(numKeys, 0.99);
+  public static PolicyThreadTrace[] buildPolicyTraces(PolicyTraceOptions options) {
+    final int numThreads = options.numThreads();
+    final int opsPerThread = options.opsPerThread();
+    final int numKeys = options.numKeys();
+    final SkewMode skew = options.skew();
+    final int writePct = options.writePct();
+    YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(numKeys, DEFAULT_ZIPF_THETA);
     RoutePolicyKey hotRouteKey = makePolicyKey(0);
     RoutePolicyKey[] canonicalKeys = new RoutePolicyKey[numKeys];
     for (int i = 0; i < numKeys; i++) {
@@ -389,14 +427,15 @@ public final class JavaConcurrentMapForensics {
 
     PolicyThreadTrace[] traces = new PolicyThreadTrace[numThreads];
     for (int t = 0; t < numThreads; t++) {
-      DeterministicRng rng = new DeterministicRng(SEED_POLICIES ^ ((t + 1L) * 0x9E3779B97F4A7C15L));
+      DeterministicRng rng =
+          new DeterministicRng(SEED_POLICIES ^ ((t + 1L) * POLICY_THREAD_SEED_STRIDE));
       PolicyThreadTrace tr = new PolicyThreadTrace(opsPerThread);
       for (int i = 0; i < opsPerThread; i++) {
-        long roll = Long.remainderUnsigned(rng.nextU64(), 100);
+        long roll = Long.remainderUnsigned(rng.nextU64(), PERCENT_SCALE);
         boolean isWrite = roll < writePct;
         boolean isMiss =
             !isWrite
-                && Long.remainderUnsigned(rng.nextU64(), 100) < 20
+                && Long.remainderUnsigned(rng.nextU64(), PERCENT_SCALE) < POLICY_MISS_PCT
                 && skew != SkewMode.HOT_ROUTE_25PCT;
 
         RoutePolicyKey k;
@@ -408,14 +447,14 @@ public final class JavaConcurrentMapForensics {
         } else if (skew == SkewMode.ZIPF_099) {
           k = canonicalKeys[zipf.nextIndex(rng)];
         } else {
-          if (!isWrite && Long.remainderUnsigned(rng.nextU64(), 4) == 0) {
+          if (!isWrite && Long.remainderUnsigned(rng.nextU64(), HOT_ROUTE_READ_DIVISOR) == 0) {
             k = hotRouteKey;
           } else {
             k = canonicalKeys[zipf.nextIndex(rng)];
           }
         }
         tr.keys[i] = k;
-        tr.newRps[i] = 500 + ((i + t) % 4000);
+        tr.newRps[i] = BASE_REFRESH_RPS + ((i + t) % REFRESH_RPS_MODULUS);
         tr.kinds[i] = (byte) (isWrite ? 1 : 0);
       }
       traces[t] = tr;
@@ -427,16 +466,16 @@ public final class JavaConcurrentMapForensics {
    * Pre-generates Workflow 2 connection churn traces matching C++20 {@code
    * BuildConnectionChurnTraces}.
    *
-   * @param numThreads worker thread count
-   * @param opsPerThread operations per thread
-   * @param initialKeys initial active connection count
-   * @param skew key distribution regime
+   * @param options connection churn trace configuration
    * @return per-thread connection churn trace array
    */
-  public static ConnectionThreadTrace[] buildConnectionTraces(
-      int numThreads, int opsPerThread, int initialKeys, SkewMode skew) {
+  public static ConnectionThreadTrace[] buildConnectionTraces(ConnectionTraceOptions options) {
+    final int numThreads = options.numThreads();
+    final int opsPerThread = options.opsPerThread();
+    final int initialKeys = options.initialKeys();
+    final SkewMode skew = options.skew();
     int universe = initialKeys * 2;
-    YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(universe, 0.99);
+    YcsbScrambledZipfian zipf = new YcsbScrambledZipfian(universe, DEFAULT_ZIPF_THETA);
     long hotKey = makeConnectionKey(0);
     Long[] canonicalBoxed = new Long[universe];
     long[] canonicalRaw = new long[universe];
@@ -449,16 +488,16 @@ public final class JavaConcurrentMapForensics {
     ConnectionThreadTrace[] traces = new ConnectionThreadTrace[numThreads];
     for (int t = 0; t < numThreads; t++) {
       DeterministicRng rng =
-          new DeterministicRng(SEED_CONNECTIONS ^ ((t + 1L) * 0xBF58476D1CE4E5B9L));
+          new DeterministicRng(SEED_CONNECTIONS ^ ((t + 1L) * CONN_THREAD_SEED_STRIDE));
       ConnectionThreadTrace tr = new ConnectionThreadTrace(opsPerThread);
       for (int i = 0; i < opsPerThread; i++) {
-        long opRoll = Long.remainderUnsigned(rng.nextU64(), 100);
+        long opRoll = Long.remainderUnsigned(rng.nextU64(), PERCENT_SCALE);
         byte kind;
-        if (opRoll < 40) {
+        if (opRoll < CHURN_READ_THRESHOLD_PCT) {
           kind = 0;
-        } else if (opRoll < 50) {
+        } else if (opRoll < CHURN_READ_PLUS_UPDATE_PCT) {
           kind = 3;
-        } else if (opRoll < 75) {
+        } else if (opRoll < CHURN_UPSERT_THRESHOLD_PCT) {
           kind = 1;
         } else {
           kind = 2;
@@ -801,14 +840,16 @@ public final class JavaConcurrentMapForensics {
     {
       ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> warm = new ConcurrentHashMap<>(16384);
       populateAgedPolicyChm(warm, 8192, false);
-      PolicyThreadTrace[] wt = buildPolicyTraces(4, 25000, 8192, SkewMode.ZIPF_099, 5);
+      PolicyThreadTrace[] wt =
+          buildPolicyTraces(
+              new PolicyTraceOptions(4, 25000, 8192, SkewMode.ZIPF_099, DEFAULT_POLICY_WRITE_PCT));
       for (int w = 0; w < 3; w++) {
         executeChmPolicyWorkload(warm, wt);
       }
     }
 
     for (SkewMode skew : SkewMode.values()) {
-      int writePct = (skew == SkewMode.HOT_ROUTE_25PCT) ? 1 : 5;
+      int writePct = (skew == SkewMode.HOT_ROUTE_25PCT) ? 1 : DEFAULT_POLICY_WRITE_PCT;
       String label =
           switch (skew) {
             case UNIFORM -> "Uniform";
@@ -817,7 +858,7 @@ public final class JavaConcurrentMapForensics {
           };
       System.out.printf(
           "%n=== JAVA 25 WORKFLOW 1 ROUTE POLICY CACHE (%s, %dR/%dW, keys=%d, ops/T=%d) ===%n",
-          label, 100 - writePct, writePct, numKeys, opsPerThread);
+          label, PERCENT_SCALE - writePct, writePct, numKeys, opsPerThread);
       System.out.printf(
           "%-28s | %9s | %9s | %9s | %9s | %9s%n",
           "Engine", "1T (M/s)", "2T (M/s)", "4T (M/s)", "8T CCD0", "16T 2CCD");
@@ -826,7 +867,8 @@ public final class JavaConcurrentMapForensics {
       PolicyThreadTrace[][] tracesByTc = new PolicyThreadTrace[threadCounts.length][];
       for (int idx = 0; idx < threadCounts.length; idx++) {
         tracesByTc[idx] =
-            buildPolicyTraces(threadCounts[idx], opsPerThread, numKeys, skew, writePct);
+            buildPolicyTraces(
+                new PolicyTraceOptions(threadCounts[idx], opsPerThread, numKeys, skew, writePct));
       }
 
       // 1. ReentrantReadWriteLock + HashMap
@@ -871,7 +913,8 @@ public final class JavaConcurrentMapForensics {
     {
       ConcurrentHashMap<Long, ConnectionRateState> warm = new ConcurrentHashMap<>(16384);
       populateAgedConnectionChm(warm, 8192, false);
-      ConnectionThreadTrace[] wt = buildConnectionTraces(4, 25000, 8192, SkewMode.UNIFORM);
+      ConnectionThreadTrace[] wt =
+          buildConnectionTraces(new ConnectionTraceOptions(4, 25000, 8192, SkewMode.UNIFORM));
       for (int w = 0; w < 3; w++) {
         executeChmConnectionChurn(warm, wt, true);
       }
@@ -890,7 +933,9 @@ public final class JavaConcurrentMapForensics {
 
       ConnectionThreadTrace[][] tracesByTc = new ConnectionThreadTrace[threadCounts.length][];
       for (int idx = 0; idx < threadCounts.length; idx++) {
-        tracesByTc[idx] = buildConnectionTraces(threadCounts[idx], opsPerThread, numKeys, skew);
+        tracesByTc[idx] =
+            buildConnectionTraces(
+                new ConnectionTraceOptions(threadCounts[idx], opsPerThread, numKeys, skew));
       }
 
       double[] mops = new double[threadCounts.length];
@@ -910,7 +955,8 @@ public final class JavaConcurrentMapForensics {
 
     // Also run Workflow 4 Hot 25% & 100% 1-Key Read comparison on Java 25 CHM
     ConnectionThreadTrace[] hot25Traces =
-        buildConnectionTraces(16, opsPerThread, numKeys, SkewMode.HOT_ROUTE_25PCT);
+        buildConnectionTraces(
+            new ConnectionTraceOptions(16, opsPerThread, numKeys, SkewMode.HOT_ROUTE_25PCT));
     ConnectionThreadTrace[] oneKeyTraces = new ConnectionThreadTrace[16];
     Long hotBoxed = Long.valueOf(makeConnectionKey(0));
     long hotRaw = makeConnectionKey(0);
@@ -1133,11 +1179,12 @@ public final class JavaConcurrentMapForensics {
           workload.equals("w1_unif")
               ? SkewMode.UNIFORM
               : (workload.equals("w1_zipf") ? SkewMode.ZIPF_099 : SkewMode.HOT_ROUTE_25PCT);
-      int wp = workload.equals("w1_hot") ? 1 : 5;
+      int wp = workload.equals("w1_hot") ? 1 : DEFAULT_POLICY_WRITE_PCT;
       ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> chm =
           new ConcurrentHashMap<>(numKeys * 2);
       populateAgedPolicyChm(chm, numKeys, true);
-      PolicyThreadTrace[] base = buildPolicyTraces(16, chunk, numKeys, skew, wp);
+      PolicyThreadTrace[] base =
+          buildPolicyTraces(new PolicyTraceOptions(16, chunk, numKeys, skew, wp));
       for (int w = 0; w < 3; w++) {
         executeChmPolicyWorkload(chm, base);
       }
@@ -1162,7 +1209,8 @@ public final class JavaConcurrentMapForensics {
     if (workload.equals("w2_churn")) {
       ConcurrentHashMap<Long, ConnectionRateState> chm = new ConcurrentHashMap<>(numKeys * 2);
       populateAgedConnectionChm(chm, numKeys, true);
-      ConnectionThreadTrace[] base = buildConnectionTraces(16, chunk, numKeys, SkewMode.UNIFORM);
+      ConnectionThreadTrace[] base =
+          buildConnectionTraces(new ConnectionTraceOptions(16, chunk, numKeys, SkewMode.UNIFORM));
       for (int w = 0; w < 3; w++) {
         executeChmConnectionChurn(chm, base, false);
       }

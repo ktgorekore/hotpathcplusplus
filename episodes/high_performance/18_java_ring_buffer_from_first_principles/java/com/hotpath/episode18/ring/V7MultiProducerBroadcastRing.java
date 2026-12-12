@@ -47,6 +47,9 @@ import java.util.Arrays;
 public final class V7MultiProducerBroadcastRing {
 
   private static final VarHandle INT_ARRAY_VH = MethodHandles.arrayElementVarHandle(int[].class);
+  private static final long INITIAL_CLAIM_CURSOR = 0L;
+  private static final long INITIAL_CONSUMER_CURSOR = -1L;
+  private static final int UNPUBLISHED_LAP = -1;
 
   private final TelemetrySlot[] slots;
   private final int[] availableLap;
@@ -55,8 +58,8 @@ public final class V7MultiProducerBroadcastRing {
   private final int indexShift;
   private final WaitStrategy waitStrategy;
 
-  private final PaddedSequence claimCursor = new PaddedSequence(0L);
-  private final PaddedSequence gatingSequenceCache = new PaddedSequence(-1L);
+  private final PaddedSequence claimCursor = new PaddedSequence(INITIAL_CLAIM_CURSOR);
+  private final PaddedSequence gatingSequenceCache = new PaddedSequence(INITIAL_CONSUMER_CURSOR);
   private final PaddedSequence[] consumerCursors;
 
   public V7MultiProducerBroadcastRing(int capacity, int numConsumers, WaitStrategy waitStrategy) {
@@ -73,11 +76,11 @@ public final class V7MultiProducerBroadcastRing {
       this.slots[i] = new TelemetrySlot();
     }
     this.availableLap = new int[capacity];
-    Arrays.fill(this.availableLap, -1);
+    Arrays.fill(this.availableLap, UNPUBLISHED_LAP);
 
     this.consumerCursors = new PaddedSequence[numConsumers];
     for (int i = 0; i < numConsumers; i++) {
-      this.consumerCursors[i] = new PaddedSequence(-1L);
+      this.consumerCursors[i] = new PaddedSequence(INITIAL_CONSUMER_CURSOR);
     }
   }
 
@@ -123,8 +126,8 @@ public final class V7MultiProducerBroadcastRing {
     return batchChecksum;
   }
 
-  /** Drains up to {@code maxBatch} contiguously committed events for sink {@code consumerId}. */
-  public int drain(int consumerId, long nextSeq, int maxBatch, TelemetrySinkState sink) {
+  /** Drains up to {@code maxBatch} contiguously committed events for {@code sink}. */
+  public int drain(TelemetrySinkState sink, long nextSeq, int maxBatch) {
     final int[] localAvail = this.availableLap;
     final int localMask = this.mask;
     final int shift = this.indexShift;
@@ -152,7 +155,7 @@ public final class V7MultiProducerBroadcastRing {
     for (long s = nextSeq; s <= limit; s++) {
       sink.accept(localSlots[(int) (s & localMask)]);
     }
-    consumerCursors[consumerId].setRelease(limit);
+    consumerCursors[sink.sinkId].setRelease(limit);
     return (int) (limit - nextSeq + 1L);
   }
 

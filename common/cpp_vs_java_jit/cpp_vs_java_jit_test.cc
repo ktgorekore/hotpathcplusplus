@@ -36,7 +36,12 @@ TEST(CppVsJavaJitTest, CrossTuPolymorphicEventsAndFlatEventsMatchAllFiveTags) {
     const std::int64_t qty = 10;
     const std::uint32_t symbol_id = 42;
 
-    auto ev = MakeEventByType(tag, price, qty, symbol_id);
+    auto ev = MakeEventByType(EventSpec{
+        .type_tag = tag,
+        .price = price,
+        .qty = qty,
+        .symbol_id = symbol_id,
+    });
     auto heap_res = ev->ProcessHeapAlloc();
     const std::int64_t heap_net = heap_res->notional - heap_res->fee_ticks;
     const std::int64_t no_alloc_net = ev->ProcessNoAlloc();

@@ -167,10 +167,6 @@ public class JavaHotPathBenchmark {
    */
   @Benchmark
   public long BM_Battle2_Java21_PrimitiveSoA_FlatArrays_4M() {
-    return OrderBookLayouts.scanPrimitiveSoA(
-        primitiveSoABook.prices(),
-        primitiveSoABook.qtys(),
-        primitiveSoABook.masks(),
-        primitiveSoABook.size());
+    return OrderBookLayouts.scanPrimitiveSoA(primitiveSoABook);
   }
 }

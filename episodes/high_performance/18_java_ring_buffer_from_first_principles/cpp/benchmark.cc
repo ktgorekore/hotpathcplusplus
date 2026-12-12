@@ -38,11 +38,18 @@ static void BM_CppMagicMirror_PublishAndDrainBatch(benchmark::State& state) {
   int64_t consumer_cursor = 0;
   uint64_t prod_csum = 0;
 
+  static constexpr int64_t kSampleTimestampNs = 1000;
   for (auto _ : state) {
-    prod_csum ^= ring->PublishFrameBatch(seq, kBatch, 1000, payload.data(),
-                                         payload_bytes);
+    prod_csum ^= ring->PublishFrameBatch(FrameBatchPublishSpec{
+        .start_seq = seq,
+        .count = kBatch,
+        .timestamp_ns = kSampleTimestampNs,
+        .payload_template = payload.data(),
+        .payload_length = payload_bytes,
+    });
     seq += kBatch;
-    consumer_cursor = ring->DrainFrames(0, consumer_cursor, kBatch, stats);
+    consumer_cursor = ring->DrainFrames(
+        ConsumerDrainRequest{0, consumer_cursor, kBatch}, stats);
     benchmark::DoNotOptimize(stats.checksum);
   }
   benchmark::DoNotOptimize(prod_csum);

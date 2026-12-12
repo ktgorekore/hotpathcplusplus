@@ -62,9 +62,8 @@ extern "C" {
  * `vpgatherqq` with 100% spatial safety).
  */
 [[gnu::noinline]] std::int64_t ep14_gather_batch_bitmask_safe(
-    const Order* orders, const std::uint32_t* indices, std::size_t count,
-    std::uint32_t mask) noexcept {
-  return GatherBatchBitmaskSafe(orders, indices, count, mask);
+    OrderBatchQuery query) noexcept {
+  return GatherBatchBitmaskSafe(query);
 }
 
 /**
@@ -72,9 +71,8 @@ extern "C" {
  * chain (Unchecked).
  */
 [[gnu::noinline]] std::int64_t ep14_probe_dependent_unchecked(
-    const Order* orders, const std::uint32_t* indices, std::size_t count,
-    std::uint32_t mask) noexcept {
-  return ProbeDependentUnchecked(orders, indices, count, mask);
+    OrderBatchQuery query) noexcept {
+  return ProbeDependentUnchecked(query);
 }
 
 /**
@@ -102,19 +100,30 @@ extern "C" {
 namespace {
 
 /**
- * @brief Prints a single formatted benchmark row.
- * @param label Benchmark variant description.
- * @param elapsed_ns Total elapsed nanoseconds across `iters * count` ops.
- * @param iters Number of passes.
- * @param count Elements processed per pass.
- * @param checksum Final checksum accumulator.
+ * @struct BenchRowSummary
+ * @brief Cohesive benchmark pass timing and verification checksum row.
  */
-void PrintRow(const char* label, double elapsed_ns, std::size_t iters,
-              std::size_t count, std::int64_t checksum) {
-  const double us_per_pass = (elapsed_ns / static_cast<double>(iters)) / 1000.0;
-  const double ns_per_op = elapsed_ns / static_cast<double>(iters * count);
-  std::printf("  %-46s | %8.2f us/pass | %6.3f ns/order | sum=%lld\n", label,
-              us_per_pass, ns_per_op, static_cast<long long>(checksum));
+struct BenchRowSummary {
+  const char* label = "";
+  double elapsed_ns = 0.0;
+  std::size_t iters = 0;
+  std::size_t count = 0;
+  std::int64_t checksum = 0;
+};
+
+/**
+ * @brief Prints a single formatted benchmark row.
+ * @param row Benchmark variant label, elapsed nanoseconds, passes, and sum.
+ */
+void PrintRow(const BenchRowSummary& row) {
+  static constexpr double kNsPerUs = 1000.0;
+  const double us_per_pass =
+      (row.elapsed_ns / static_cast<double>(row.iters)) / kNsPerUs;
+  const double ns_per_op =
+      row.elapsed_ns / static_cast<double>(row.iters * row.count);
+  std::printf("  %-46s | %8.2f us/pass | %6.3f ns/order | sum=%lld\n",
+              row.label, us_per_pass, ns_per_op,
+              static_cast<long long>(row.checksum));
 }
 
 /**
@@ -147,9 +156,10 @@ void RunSequentialSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("1. Unchecked Pointer Scan (orders[i])",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.orders.size(), acc);
+    PrintRow(BenchRowSummary{
+        "1. Unchecked Pointer Scan (orders[i])",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.orders.size(), acc});
   }
 
   if (variant == "all" || variant == "hardened") {
@@ -164,9 +174,10 @@ void RunSequentialSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("2. Hardened Fast Trap (i >= n -> ud2)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.orders.size(), acc);
+    PrintRow(BenchRowSummary{
+        "2. Hardened Fast Trap (i >= n -> ud2)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.orders.size(), acc});
   }
 
   if (variant == "all" || variant == "span") {
@@ -181,9 +192,10 @@ void RunSequentialSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("3. C++20 std::span<const Order>",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.orders.size(), acc);
+    PrintRow(BenchRowSummary{
+        "3. C++20 std::span<const Order>",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.orders.size(), acc});
   }
 
   if (variant == "all" || variant == "at") {
@@ -198,9 +210,10 @@ void RunSequentialSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("4. Exception-Throwing std::vector::at(i)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.orders.size(), acc);
+    PrintRow(BenchRowSummary{
+        "4. Exception-Throwing std::vector::at(i)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.orders.size(), acc});
   }
 }
 
@@ -237,9 +250,10 @@ void RunBatchGatherSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("1. Unchecked Gather (AVX-512 vpgatherqq)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "1. Unchecked Gather (AVX-512 vpgatherqq)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "hardened") {
@@ -254,9 +268,10 @@ void RunBatchGatherSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("2. Hardened Trap Gather (cmp + jae ud2, Scalar)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "2. Hardened Trap Gather (cmp + jae ud2, Scalar)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "span") {
@@ -271,9 +286,10 @@ void RunBatchGatherSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("3. C++20 std::span Gather (Checked Assertions)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "3. C++20 std::span Gather (Checked Assertions)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "at") {
@@ -288,30 +304,30 @@ void RunBatchGatherSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("4. std::vector::at(idx) (Throws out_of_range)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "4. std::vector::at(idx) (Throws out_of_range)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "bitmask") {
+    const OrderBatchQuery query{ds.orders.data(), ds.random_idx.data(),
+                                ds.random_idx.size(), kDefaultBookMask};
     for (std::size_t w = 0; w < 50; ++w) {
-      DoNotOptimize(ep14_gather_batch_bitmask_safe(
-          ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(),
-          kDefaultBookMask));
+      DoNotOptimize(ep14_gather_batch_bitmask_safe(query));
     }
     std::int64_t acc = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::size_t r = 0; r < iters; ++r) {
       ClobberMemory();
-      acc += ep14_gather_batch_bitmask_safe(
-          ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(),
-          kDefaultBookMask);
+      acc += ep14_gather_batch_bitmask_safe(query);
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("5. Bitmask-Safe Gather (idx & 0xFFFF, AVX-512)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "5. Bitmask-Safe Gather (idx & 0xFFFF, AVX-512)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 }
 
@@ -332,24 +348,23 @@ void RunDependentProbeSuite(const SpatialDataset& ds, std::size_t iters,
       "==================\n");
 
   if (variant == "all" || variant == "unchecked") {
+    const OrderBatchQuery query{ds.orders.data(), ds.random_idx.data(),
+                                ds.random_idx.size(), kDefaultBookMask};
     for (std::size_t w = 0; w < 50; ++w) {
-      DoNotOptimize(ep14_probe_dependent_unchecked(
-          ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(),
-          kDefaultBookMask));
+      DoNotOptimize(ep14_probe_dependent_unchecked(query));
     }
     std::int64_t acc = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::size_t r = 0; r < iters; ++r) {
       ClobberMemory();
-      acc += ep14_probe_dependent_unchecked(
-          ds.orders.data(), ds.random_idx.data(), ds.random_idx.size(),
-          kDefaultBookMask);
+      acc += ep14_probe_dependent_unchecked(query);
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("1. Unchecked Dependent Probe (orders[idx])",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "1. Unchecked Dependent Probe (orders[idx])",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "hardened") {
@@ -366,9 +381,10 @@ void RunDependentProbeSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("2. Hardened Fast Trap Probe (cmp + jae ud2)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "2. Hardened Fast Trap Probe (cmp + jae ud2)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 
   if (variant == "all" || variant == "at") {
@@ -384,9 +400,10 @@ void RunDependentProbeSuite(const SpatialDataset& ds, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("3. std::vector::at(idx) Probe (Exception Check)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             ds.random_idx.size(), acc);
+    PrintRow(BenchRowSummary{
+        "3. std::vector::at(idx) Probe (Exception Check)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        ds.random_idx.size(), acc});
   }
 }
 
@@ -425,9 +442,10 @@ void RunTemporalSuite(const TemporalChurnScenario& scenario, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("1. Unchecked Slot Index (25% Silent ABA Bug!)",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             scenario.lookup_order.size(), acc);
+    PrintRow(BenchRowSummary{
+        "1. Unchecked Slot Index (25% Silent ABA Bug!)",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        scenario.lookup_order.size(), acc});
     std::printf(
         "     -> Forensic Audit: valid=%zu | rejected=%zu | "
         "SILENT_ABA_CORRUPTIONS=%zu (25.0%%!)\n",
@@ -450,9 +468,10 @@ void RunTemporalSuite(const TemporalChurnScenario& scenario, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("2. 64-Bit Generational Slab Handle (Safe O(1))",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             scenario.lookup_order.size(), acc);
+    PrintRow(BenchRowSummary{
+        "2. 64-Bit Generational Slab Handle (Safe O(1))",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        scenario.lookup_order.size(), acc});
     std::printf(
         "     -> Forensic Audit: valid=%zu | rejected=%zu | "
         "SILENT_ABA_CORRUPTIONS=%zu (100%% Safe!)\n",
@@ -474,9 +493,10 @@ void RunTemporalSuite(const TemporalChurnScenario& scenario, std::size_t iters,
     }
     const auto t1 = std::chrono::steady_clock::now();
     DoNotOptimize(acc);
-    PrintRow("3. Reference-Counted std::weak_ptr::lock()",
-             std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
-             scenario.lookup_order.size(), acc);
+    PrintRow(BenchRowSummary{
+        "3. Reference-Counted std::weak_ptr::lock()",
+        std::chrono::duration<double, std::nano>(t1 - t0).count(), iters,
+        scenario.lookup_order.size(), acc});
     std::printf(
         "     -> Forensic Audit: valid=%zu | rejected=%zu | "
         "SILENT_ABA_CORRUPTIONS=0 (Heap Indirection)\n",

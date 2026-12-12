@@ -100,10 +100,7 @@ public class JavaMemorySafetyBenchmark {
   @Benchmark
   public long BM_Battle1B_Java21_BatchGather_PrimitiveBitmask() {
     return JavaMemorySafetyEngine.gatherBatchPrimitiveBitmask(
-        spatialDataset.prices,
-        spatialDataset.quantities,
-        spatialDataset.randomIdx,
-        JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+        spatialDataset, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
   }
 
   /**
@@ -125,10 +122,7 @@ public class JavaMemorySafetyBenchmark {
   @Benchmark
   public long BM_Battle1C_Java21_DependentProbe_Primitive() {
     return JavaMemorySafetyEngine.probeDependentPrimitive(
-        spatialDataset.prices,
-        spatialDataset.quantities,
-        spatialDataset.randomIdx,
-        JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+        spatialDataset, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
   }
 
   /**
@@ -150,9 +144,6 @@ public class JavaMemorySafetyBenchmark {
   @Benchmark
   public long BM_Battle3_Java21_Temporal_ManagedHeapWithChurn() {
     return JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(
-        temporalDataset.originalHeapRefs,
-        temporalDataset.liveHeapBook,
-        temporalDataset.lookupOrder,
-        ++passCounter);
+        temporalDataset, ++passCounter);
   }
 }

@@ -236,24 +236,38 @@ class HeapChurnGuard {
 };
 
 /**
- * @brief Reads Linux process resident set size (VmRSS) and high-water mark
- *        (VmHWM) in bytes from /proc/self/status.
- * @param rss_bytes Out parameter receiving VmRSS in bytes (0 on failure).
- * @param hwm_bytes Out parameter receiving VmHWM in bytes (0 on failure).
+ * @struct ProcessMemoryBytes
+ * @brief Resident (`VmRSS`) and high-water-mark (`VmHWM`) process memory in
+ *        bytes sampled from `/proc/self/status`.
  */
-inline void ReadProcessMemoryBytes(std::uint64_t& rss_bytes,
-                                   std::uint64_t& hwm_bytes) noexcept {
-  rss_bytes = 0;
-  hwm_bytes = 0;
+struct ProcessMemoryBytes {
+  std::uint64_t rss_bytes = 0;
+  std::uint64_t hwm_bytes = 0;
+};
+
+/**
+ * @brief Reads Linux process resident set size (`VmRSS`) and high-water mark
+ *        (`VmHWM`) in bytes from `/proc/self/status`.
+ * @return Populated `ProcessMemoryBytes` snapshot (zeros on read failure).
+ */
+[[nodiscard]] inline ProcessMemoryBytes ReadProcessMemoryBytes() noexcept {
+  static constexpr std::string_view kVmRssPrefix = "VmRSS:";
+  static constexpr std::string_view kVmHwmPrefix = "VmHWM:";
+  static constexpr std::uint64_t kBytesPerKiB = 1024ULL;
+
+  ProcessMemoryBytes snapshot{};
   std::ifstream in("/proc/self/status");
   std::string line;
   while (std::getline(in, line)) {
-    if (line.rfind("VmRSS:", 0) == 0) {
-      rss_bytes = std::stoull(line.substr(6)) * 1024ULL;
-    } else if (line.rfind("VmHWM:", 0) == 0) {
-      hwm_bytes = std::stoull(line.substr(6)) * 1024ULL;
+    if (line.rfind(kVmRssPrefix.data(), 0) == 0) {
+      snapshot.rss_bytes =
+          std::stoull(line.substr(kVmRssPrefix.size())) * kBytesPerKiB;
+    } else if (line.rfind(kVmHwmPrefix.data(), 0) == 0) {
+      snapshot.hwm_bytes =
+          std::stoull(line.substr(kVmHwmPrefix.size())) * kBytesPerKiB;
     }
   }
+  return snapshot;
 }
 
 /** @brief Summary percentiles for streaming insert latency telemetry. */
@@ -295,25 +309,38 @@ struct TailPercentiles {
 }
 
 /**
+ * @struct HashDosKeySet
+ * @brief Adversarial prime-multiple key set colliding into bucket 0 together
+ *        with the discovered libstdc++ prime bucket count.
+ */
+struct HashDosKeySet {
+  std::vector<std::uint64_t> keys;
+  std::uint64_t discovered_prime = 0;
+};
+
+/**
  * @brief Discovers GCC libstdc++'s exact prime bucket count for `count` keys
  *        and generates `count` colliding multiples `(i + 1) * B_prime` that all
  *        map to bucket 0 under libstdc++'s identity `std::hash<uint64_t>`.
  * @param count Number of adversarial colliding keys to generate.
- * @param discovered_prime Out parameter receiving the prime bucket count.
- * @return Vector of `count` keys colliding into bucket 0.
+ * @return Populated `HashDosKeySet` containing colliding keys and bucket prime.
  */
-[[nodiscard]] inline std::vector<std::uint64_t> BuildLibstdcxxHashDosKeys(
-    std::size_t count, std::uint64_t& discovered_prime) {
+[[nodiscard]] inline HashDosKeySet BuildLibstdcxxHashDosKeys(
+    std::size_t count) {
   std::unordered_map<std::uint64_t, std::uint64_t> probe;
   probe.reserve(count);
-  discovered_prime = static_cast<std::uint64_t>(probe.bucket_count());
+  const std::uint64_t discovered_prime =
+      static_cast<std::uint64_t>(probe.bucket_count());
 
   std::vector<std::uint64_t> keys;
   keys.reserve(count);
   for (std::size_t i = 0; i < count; ++i) {
     keys.push_back(static_cast<std::uint64_t>(i + 1) * discovered_prime);
   }
-  return keys;
+  return HashDosKeySet{
+      .keys = std::move(keys),
+      .discovered_prime = discovered_prime,
+  };
 }
 
 /**

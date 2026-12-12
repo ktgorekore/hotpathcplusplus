@@ -42,10 +42,12 @@ namespace hotpath::episode15 {
 int RunHashDosRepro() {
   using Clock = std::chrono::steady_clock;
 
-  std::uint64_t prime = 0;
-  const std::vector<std::uint64_t> crafted =
-      BuildLibstdcxxHashDosKeys(kNumHashDosKeys, prime);
-  const GatewayDataset normal = BuildDataset(kNumHashDosKeys, 1024);
+  static constexpr std::size_t kDefaultQueryCount = 1024;
+  const HashDosKeySet dos = BuildLibstdcxxHashDosKeys(kNumHashDosKeys);
+  const std::vector<std::uint64_t>& crafted = dos.keys;
+  const std::uint64_t prime = dos.discovered_prime;
+  const GatewayDataset normal =
+      BuildDataset(kNumHashDosKeys, kDefaultQueryCount);
 
   std::cout << "=== Episode 15 Live HashDoS Reproducer (" << kNumHashDosKeys
             << " Keys) ===\n";

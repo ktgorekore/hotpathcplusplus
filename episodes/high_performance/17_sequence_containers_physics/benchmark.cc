@@ -105,8 +105,14 @@ BENCHMARK(BM_Story1A_AgedScan_BoostIntrusiveList)
  *        `std::list` using linear search + `O(1)` erase.
  * @param state Google Benchmark runner state.
  */
+inline constexpr RuleTableWorkloadOptions kDefaultBenchRuleOpts{
+    .rule_count = 8'192,
+    .num_unsubscribes = 512,
+    .scan_every = kDefaultRuleScanEvery,
+};
+
 void BM_Story1A_Unsub_StdListLinearAged(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   PreAgedListUnsubscribeState aged(wl);
   std::list<SubscriptionRule> working = aged.prototype_list;
   for (auto _ : state) {
@@ -126,12 +132,13 @@ BENCHMARK(BM_Story1A_Unsub_StdListLinearAged);
  * @param state Google Benchmark runner state.
  */
 void BM_Story1A_Unsub_StdListIndexedAged(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   PreAgedListUnsubscribeState aged(wl);
   std::list<SubscriptionRule> working = aged.prototype_list;
   absl::flat_hash_map<std::uint64_t, std::list<SubscriptionRule>::iterator>
       index;
   index.reserve(16'384);
+  IndexedListRuleTable table{working, index};
   for (auto _ : state) {
     state.PauseTiming();
     PreAgedListUnsubscribeState::RestoreInPlace(working, wl);
@@ -140,7 +147,7 @@ void BM_Story1A_Unsub_StdListIndexedAged(benchmark::State& state) {
       index.emplace(it->rule_id, it);
     }
     state.ResumeTiming();
-    auto cs = RunRuleTableStdListIndexed(working, index, wl);
+    auto cs = RunRuleTableStdListIndexed(table, wl);
     benchmark::DoNotOptimize(cs);
   }
 }
@@ -152,7 +159,7 @@ BENCHMARK(BM_Story1A_Unsub_StdListIndexedAged);
  * @param state Google Benchmark runner state.
  */
 void BM_Story1A_Unsub_StdVectorOrdered(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   std::vector<SubscriptionRule> working;
   working.reserve(8'192);
   for (auto _ : state) {
@@ -171,7 +178,7 @@ BENCHMARK(BM_Story1A_Unsub_StdVectorOrdered);
  * @param state Google Benchmark runner state.
  */
 void BM_Story1A_Unsub_StdVectorSwapPop(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   std::vector<SubscriptionRule> working;
   working.reserve(8'192);
   for (auto _ : state) {
@@ -191,11 +198,12 @@ BENCHMARK(BM_Story1A_Unsub_StdVectorSwapPop);
  * @param state Google Benchmark runner state.
  */
 void BM_Story1A_Unsub_StdVectorSparseSetSwapPop(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   std::vector<SubscriptionRule> working;
   working.reserve(8'192);
   absl::flat_hash_map<std::uint64_t, std::size_t> index;
   index.reserve(16'384);
+  IndexedVectorRuleTable table{working, index};
   for (auto _ : state) {
     state.PauseTiming();
     working = wl.initial_rules;
@@ -204,7 +212,7 @@ void BM_Story1A_Unsub_StdVectorSparseSetSwapPop(benchmark::State& state) {
       index.emplace(working[i].rule_id, i);
     }
     state.ResumeTiming();
-    auto cs = RunRuleTableVectorIndexedSwapPop(working, index, wl);
+    auto cs = RunRuleTableVectorIndexedSwapPop(table, wl);
     benchmark::DoNotOptimize(cs);
   }
 }
@@ -217,11 +225,12 @@ BENCHMARK(BM_Story1A_Unsub_StdVectorSparseSetSwapPop);
  * @param state Google Benchmark runner state.
  */
 void BM_Story1A_Unsub_StdVectorTombstoneCompact(benchmark::State& state) {
-  const auto wl = BuildRuleTableWorkload(8'192, 512, 8);
+  const auto wl = BuildRuleTableWorkload(kDefaultBenchRuleOpts);
   std::vector<SubscriptionRule> working;
   working.reserve(8'704);
   absl::flat_hash_map<std::uint64_t, std::size_t> index;
   index.reserve(16'384);
+  IndexedVectorRuleTable table{working, index};
   for (auto _ : state) {
     state.PauseTiming();
     working = wl.initial_rules;
@@ -231,7 +240,7 @@ void BM_Story1A_Unsub_StdVectorTombstoneCompact(benchmark::State& state) {
       index.emplace(working[i].rule_id, i);
     }
     state.ResumeTiming();
-    auto cs = RunRuleTableVectorTombstoneCompact(working, index, wl);
+    auto cs = RunRuleTableVectorTombstoneCompact(table, wl);
     benchmark::DoNotOptimize(cs);
   }
 }

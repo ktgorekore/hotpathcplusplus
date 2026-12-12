@@ -101,15 +101,13 @@ void RunMacroFilter(int iters) {
 
   std::map<uint64_t, ScheduledEvent> cfg_std;
   PopulateAgedTree(
-      &cfg_std, cfg_keys,
-      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &cfg_std, TreePopulationOptions{cfg_keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   absl::btree_map<uint64_t, ScheduledEvent> cfg_bt;
   PopulateAgedTree(
-      &cfg_bt, cfg_keys,
-      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &cfg_bt, TreePopulationOptions{cfg_keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   std::vector<std::pair<uint64_t, ScheduledEvent>> cfg_raw;
   cfg_raw.reserve(4096);
@@ -153,15 +151,13 @@ void RunMacroFilter(int iters) {
 
   std::map<uint64_t, ScheduledEvent> win_std;
   PopulateAgedTree(
-      &win_std, win_keys,
-      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &win_std, TreePopulationOptions{win_keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   absl::btree_map<uint64_t, ScheduledEvent> win_bt;
   PopulateAgedTree(
-      &win_bt, win_keys,
-      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &win_bt, TreePopulationOptions{win_keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   std::vector<std::pair<uint64_t, ScheduledEvent>> win_raw;
   win_raw.reserve(kWinN);
@@ -308,9 +304,8 @@ void RunWindowScans(int iters) {
 
   std::map<uint64_t, ScheduledEvent> fresh_sm;
   PopulateAgedTree(
-      &fresh_sm, keys,
-      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/false);
+      &fresh_sm, TreePopulationOptions{keys, /*age_heap=*/false},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
   const double fresh_2048_us =
       MeasureMedianNsPerOp(
           iters, 20000,
@@ -329,13 +324,13 @@ void RunWindowScans(int iters) {
 
   std::map<uint64_t, ScheduledEvent> sm;
   PopulateAgedTree(
-      &sm, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &sm, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   absl::btree_map<uint64_t, ScheduledEvent> bm;
   PopulateAgedTree(
-      &bm, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &bm, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   std::vector<std::pair<uint64_t, ScheduledEvent>> raw;
   raw.reserve(kN);
@@ -423,9 +418,8 @@ void RunBufferedVsLive(int iters) {
     std::vector<uint64_t> active = init_keys;
     std::map<uint64_t, ScheduledEvent> m;
     PopulateAgedTree(
-        &m, active,
-        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-        /*age_heap=*/true);
+        &m, TreePopulationOptions{active, /*age_heap=*/true},
+        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
     SplitMix64 rng(0xB100ULL);
     uint64_t seq = kN + 1;
     return MeasureMedianNsPerOp(
@@ -521,9 +515,8 @@ void RunBufferedVsLive(int iters) {
     std::vector<uint64_t> active = init_keys;
     absl::btree_map<uint64_t, ScheduledEvent> m;
     PopulateAgedTree(
-        &m, active,
-        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-        /*age_heap=*/true);
+        &m, TreePopulationOptions{active, /*age_heap=*/true},
+        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
     SplitMix64 rng(0xB100ULL);
     uint64_t seq = kN + 1;
     return MeasureMedianNsPerOp(
@@ -673,15 +666,13 @@ void RunFatPayloadFanout(int iters) {
 
   // 1. Inline 256B payload inside absl::btree_map (collapses to ~1 slot/node!)
   absl::btree_map<uint64_t, FatScheduledEvent> inline_bt;
-  PopulateAgedTree(
-      &inline_bt, keys,
-      [](uint64_t k, size_t i) {
-        FatScheduledEvent ev{};
-        ev.job_id = i;
-        ev.usage_units = 10 + (k & 0xFFULL);
-        return ev;
-      },
-      /*age_heap=*/true);
+  PopulateAgedTree(&inline_bt, TreePopulationOptions{keys, /*age_heap=*/true},
+                   [](uint64_t k, size_t i) {
+                     FatScheduledEvent ev{};
+                     ev.job_id = i;
+                     ev.usage_units = 10 + (k & 0xFFULL);
+                     return ev;
+                   });
 
   const double inline_lookup_ns = MeasureMedianNsPerOp(iters, 500000, [&]() {
     uint64_t s = 0;
@@ -715,10 +706,8 @@ void RunFatPayloadFanout(int iters) {
     slab[i].usage_units = 10 + (keys[i] & 0xFFULL);
   }
   absl::btree_map<uint64_t, uint32_t> handle_bt;
-  PopulateAgedTree(
-      &handle_bt, keys,
-      [](uint64_t, size_t i) { return static_cast<uint32_t>(i); },
-      /*age_heap=*/true);
+  PopulateAgedTree(&handle_bt, TreePopulationOptions{keys, /*age_heap=*/true},
+                   [](uint64_t, size_t i) { return static_cast<uint32_t>(i); });
 
   const double handle_lookup_ns = MeasureMedianNsPerOp(iters, 500000, [&]() {
     uint64_t s = 0;
@@ -890,8 +879,8 @@ void RunPerfWorkload(const std::string& engine, size_t n, size_t ops) {
   if (engine == "std_map") {
     std::map<uint64_t, ScheduledEvent> m;
     PopulateAgedTree(
-        &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-        /*age_heap=*/true);
+        &m, TreePopulationOptions{keys, /*age_heap=*/true},
+        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
     t0 = Clock::now();
     for (size_t i = 0; i < ops; ++i) {
       auto it = m.lower_bound(queries[i & kMask]);
@@ -919,8 +908,8 @@ void RunPerfWorkload(const std::string& engine, size_t n, size_t ops) {
   } else if (engine == "absl_btree") {
     absl::btree_map<uint64_t, ScheduledEvent> m;
     PopulateAgedTree(
-        &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-        /*age_heap=*/true);
+        &m, TreePopulationOptions{keys, /*age_heap=*/true},
+        [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
     t0 = Clock::now();
     for (size_t i = 0; i < ops; ++i) {
       auto it = m.lower_bound(queries[i & kMask]);

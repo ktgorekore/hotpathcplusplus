@@ -19,7 +19,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hotpath.episode19.JavaConcurrentMapForensics.ConnectionRateState;
 import com.hotpath.episode19.JavaConcurrentMapForensics.ConnectionThreadTrace;
+import com.hotpath.episode19.JavaConcurrentMapForensics.ConnectionTraceOptions;
 import com.hotpath.episode19.JavaConcurrentMapForensics.PolicyThreadTrace;
+import com.hotpath.episode19.JavaConcurrentMapForensics.PolicyTraceOptions;
 import com.hotpath.episode19.JavaConcurrentMapForensics.RoutePolicyKey;
 import com.hotpath.episode19.JavaConcurrentMapForensics.RoutePolicyValue;
 import com.hotpath.episode19.JavaConcurrentMapForensics.RunResult;
@@ -36,7 +38,8 @@ public class JavaConcurrentMapTest {
   void splitMixKeyAndReadChecksumsMatchBetweenRwLockAndChm() throws Exception {
     final int numKeys = 4096;
     PolicyThreadTrace[] traces =
-        JavaConcurrentMapForensics.buildPolicyTraces(1, 8000, numKeys, SkewMode.ZIPF_099, 0);
+        JavaConcurrentMapForensics.buildPolicyTraces(
+            new PolicyTraceOptions(1, 8000, numKeys, SkewMode.ZIPF_099, 0));
 
     ConcurrentHashMap<RoutePolicyKey, RoutePolicyValue> chm = new ConcurrentHashMap<>(numKeys);
     HashMap<RoutePolicyKey, RoutePolicyValue> hm = new HashMap<>(numKeys);
@@ -60,7 +63,8 @@ public class JavaConcurrentMapTest {
     JavaConcurrentMapForensics.populateAgedConnectionChm(chm, initKeys, true);
 
     ConnectionThreadTrace[] traces =
-        JavaConcurrentMapForensics.buildConnectionTraces(8, 4000, initKeys, SkewMode.ZIPF_099);
+        JavaConcurrentMapForensics.buildConnectionTraces(
+            new ConnectionTraceOptions(8, 4000, initKeys, SkewMode.ZIPF_099));
     RunResult res = JavaConcurrentMapForensics.executeChmConnectionChurn(chm, traces, true);
     assertThat(res.finalSize()).isGreaterThan(500);
     assertThat(res.mOpsPerSec()).isGreaterThan(0.1);

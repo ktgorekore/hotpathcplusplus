@@ -57,11 +57,18 @@ void BM_Battle1_Cpp_NaiveOop_HeapAndVirtual(benchmark::State& state) {
                           : static_cast<std::uint8_t>(i % 5);
   }
 
+  static constexpr std::uint32_t kDefaultSymbolId = 42;
+  static constexpr std::int64_t kBasePriceTicks = 100;
+  static constexpr std::int64_t kBaseQtyLots = 10;
   std::size_t idx = 0;
   for (auto _ : state) {
     const std::uint8_t tag = tags[idx++ & (kBattle1BatchSize - 1)];
-    auto ev = MakeEventByType(tag, static_cast<std::int64_t>(100 + (idx & 63)),
-                              static_cast<std::int64_t>(10 + (idx & 15)), 42);
+    auto ev = MakeEventByType(EventSpec{
+        .type_tag = tag,
+        .price = kBasePriceTicks + static_cast<std::int64_t>(idx & 63),
+        .qty = kBaseQtyLots + static_cast<std::int64_t>(idx & 15),
+        .symbol_id = kDefaultSymbolId,
+    });
     auto res = ev->ProcessHeapAlloc();
     std::int64_t net = res->notional - res->fee_ticks;
     benchmark::DoNotOptimize(net);
@@ -93,8 +100,15 @@ void BM_Battle1_Cpp_CrossTuVirtual_NoAlloc(benchmark::State& state) {
     } else {
       tag = static_cast<std::uint8_t>(i % 5);
     }
-    ring[i] = MakeEventByType(tag, static_cast<std::int64_t>(100 + (i & 63)),
-                              static_cast<std::int64_t>(10 + (i & 15)), 42);
+    static constexpr std::uint32_t kDefaultSymbolId = 42;
+    static constexpr std::int64_t kBasePriceTicks = 100;
+    static constexpr std::int64_t kBaseQtyLots = 10;
+    ring[i] = MakeEventByType(EventSpec{
+        .type_tag = tag,
+        .price = kBasePriceTicks + static_cast<std::int64_t>(i & 63),
+        .qty = kBaseQtyLots + static_cast<std::int64_t>(i & 15),
+        .symbol_id = kDefaultSymbolId,
+    });
   }
 
   std::size_t idx = 0;

@@ -36,9 +36,7 @@ final class JavaMemorySafetyTest {
 
     long gatherChecked =
         JavaMemorySafetyEngine.gatherBatchPrimitiveChecked(ds.prices, ds.quantities, ds.randomIdx);
-    long gatherBitmask =
-        JavaMemorySafetyEngine.gatherBatchPrimitiveBitmask(
-            ds.prices, ds.quantities, ds.randomIdx, mask);
+    long gatherBitmask = JavaMemorySafetyEngine.gatherBatchPrimitiveBitmask(ds, mask);
     long gatherObj = JavaMemorySafetyEngine.gatherBatchObjectArray(ds.orderObjs, ds.randomIdx);
     assertTrue(gatherChecked > 0L);
     assertEquals(gatherChecked, gatherBitmask);
@@ -57,9 +55,7 @@ final class JavaMemorySafetyTest {
     long slabSum =
         JavaMemorySafetyEngine.runTemporalPrimitiveSlabLookup(
             td.slab, td.originalSlabHandles, td.lookupOrder);
-    long heapSum =
-        JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(
-            td.originalHeapRefs, td.liveHeapBook, td.lookupOrder, 0);
+    long heapSum = JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(td, 0);
 
     assertTrue(slabSum > 0L);
     assertEquals(slabSum, heapSum);

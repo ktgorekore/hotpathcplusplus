@@ -1051,35 +1051,54 @@ inline std::vector<uint64_t> GenerateWindowQueries(
   return queries;
 }
 
+inline constexpr size_t kMaxTreeAgingPreBlocks = 262144;
+inline constexpr size_t kMaxTreeInterleavedNoiseBlocks = 131072;
+inline constexpr uint64_t kTreeAgingSeedBase = 0xA6E0001ULL;
+inline constexpr uint64_t kTreeScatterSeedBase = 0x5CA77E2ULL;
+inline constexpr size_t kSmallNoiseAllocBytes = 64;
+inline constexpr size_t kLargeNoiseAllocBytes = 128;
+
+/**
+ * @struct TreePopulationOptions
+ * @brief Cohesive key-set view and heap-aging flag for populating an ordered
+ *        tree container.
+ */
+struct TreePopulationOptions {
+  const std::vector<uint64_t>& keys;
+  bool age_heap = true;
+};
+
 /**
  * @brief Populates a tree container (`std::map` or `absl::btree_map`) on a
  *        realistically fragmented heap (Google C++ Style pointer out-param).
  * @tparam MapType Associative map supporting `clear()` and `emplace(key, val)`.
  * @tparam ValueFactory Callable taking `(uint64_t key, size_t idx) -> Value`.
  * @param map Non-null output container pointer.
- * @param keys Insertion keys.
+ * @param options Key sequence and heap-aging flag.
  * @param make_val Payload factory.
- * @param age_heap Whether to fragment heap arenas before and during inserts.
  */
 template <typename MapType, typename ValueFactory>
-inline void PopulateAgedTree(MapType* map, const std::vector<uint64_t>& keys,
-                             ValueFactory&& make_val, bool age_heap) {
+inline void PopulateAgedTree(MapType* map, TreePopulationOptions options,
+                             ValueFactory&& make_val) {
+  const auto& keys = options.keys;
   map->clear();
-  if (!age_heap) {
+  if (!options.age_heap) {
     for (size_t i = 0; i < keys.size(); ++i) {
       map->emplace(keys[i], make_val(keys[i], i));
     }
     return;
   }
-  const size_t pre_blocks = std::min<size_t>(keys.size(), 262144);
-  HeapAgingGuard guard(pre_blocks, 0xA6E0001ULL ^ keys.size());
+  const size_t pre_blocks =
+      std::min<size_t>(keys.size(), kMaxTreeAgingPreBlocks);
+  HeapAgingGuard guard(pre_blocks, kTreeAgingSeedBase ^ keys.size());
   std::vector<void*> noise;
-  noise.reserve(std::min<size_t>(keys.size(), 131072));
-  SplitMix64 rng(0x5CA77E2ULL ^ keys.size());
+  noise.reserve(std::min<size_t>(keys.size(), kMaxTreeInterleavedNoiseBlocks));
+  SplitMix64 rng(kTreeScatterSeedBase ^ keys.size());
   for (size_t i = 0; i < keys.size(); ++i) {
     map->emplace(keys[i], make_val(keys[i], i));
-    if ((i & 3U) == 0 && noise.size() < 131072) {
-      const size_t sz = (rng.Next() & 1U) ? 64 : 128;
+    if ((i & 3U) == 0 && noise.size() < kMaxTreeInterleavedNoiseBlocks) {
+      const size_t sz =
+          (rng.Next() & 1U) ? kSmallNoiseAllocBytes : kLargeNoiseAllocBytes;
       void* p = ::operator new(sz);
       *static_cast<uint8_t*>(p) = static_cast<uint8_t>(i);
       noise.push_back(p);

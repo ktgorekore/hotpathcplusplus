@@ -15,22 +15,10 @@
 package com.hotpath.episode18.ring;
 
 import static com.hotpath.episode18.model.TelemetryFrameLayout.FIXED_SLOT_BYTES;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.INT_LE;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.LONG_LE;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_ENDPOINT_ID;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_LATENCY_US;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_PAYLOAD_BYTES;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_PAYLOAD_TAG;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SEQ;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SERVICE_ID;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SPAN_ID;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_STATUS_FLAGS;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TRACE_HI;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TRACE_LO;
-import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TS;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.observeFixedSlot;
 import static com.hotpath.episode18.model.TelemetryFrameLayout.writeSyntheticFixedSlot;
 
-import com.hotpath.episode18.model.TelemetryEvent;
+import com.hotpath.episode18.model.TelemetryFrameLayout.FixedSlotWriteCursor;
 import com.hotpath.episode18.wait.WaitStrategy;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
@@ -51,6 +39,9 @@ import java.lang.foreign.MemorySegment;
  */
 public final class V5OffHeapSegmentRing implements AutoCloseable {
 
+  private static final long INITIAL_CURSOR_VALUE = -1L;
+  private static final long SEGMENT_ALIGNMENT_BYTES = 64L;
+
   /** Selectable FFM Arena lifetime model for empirical C2 JIT liveness-check comparison. */
   public enum ArenaMode {
     /** Multi-threaded + deterministic {@link #close()} via thread-local safepoint handshake. */
@@ -61,6 +52,10 @@ public final class V5OffHeapSegmentRing implements AutoCloseable {
     GLOBAL
   }
 
+  /** Configuration parameters for constructing a {@link V5OffHeapSegmentRing}. */
+  public record Config(
+      int capacity, int numConsumers, WaitStrategy waitStrategy, ArenaMode arenaMode) {}
+
   private final Arena arena;
   private final ArenaMode arenaMode;
   private final MemorySegment dataSegment;
@@ -68,33 +63,35 @@ public final class V5OffHeapSegmentRing implements AutoCloseable {
   private final int mask;
   private final WaitStrategy waitStrategy;
 
-  private final PaddedSequence producerCursor = new PaddedSequence(-1L);
+  private final PaddedSequence producerCursor = new PaddedSequence(INITIAL_CURSOR_VALUE);
   private final PaddedSequence[] consumerCursors;
-  private long cachedMinConsumerSeq = -1L;
+  private final FixedSlotWriteCursor writeCursor = new FixedSlotWriteCursor();
+  private long cachedMinConsumerSeq = INITIAL_CURSOR_VALUE;
 
-  public V5OffHeapSegmentRing(
-      int capacity, int numConsumers, WaitStrategy waitStrategy, ArenaMode arenaMode) {
-    if (capacity <= 0 || (capacity & (capacity - 1)) != 0) {
+  public V5OffHeapSegmentRing(Config config) {
+    int ringCapacity = config.capacity();
+    if (ringCapacity <= 0 || (ringCapacity & (ringCapacity - 1)) != 0) {
       throw new IllegalArgumentException("capacity must be a power of two");
     }
-    this.capacity = capacity;
-    this.mask = capacity - 1;
-    this.waitStrategy = waitStrategy;
-    this.arenaMode = arenaMode;
+    this.capacity = ringCapacity;
+    this.mask = ringCapacity - 1;
+    this.waitStrategy = config.waitStrategy();
+    this.arenaMode = config.arenaMode();
     this.arena =
-        switch (arenaMode) {
+        switch (this.arenaMode) {
           case SHARED -> Arena.ofShared();
           case AUTO -> Arena.ofAuto();
           case GLOBAL -> Arena.global();
         };
-    long totalBytes = capacity * FIXED_SLOT_BYTES;
-    this.dataSegment = this.arena.allocate(totalBytes, 64L);
+    long totalBytes = ringCapacity * FIXED_SLOT_BYTES;
+    this.dataSegment = this.arena.allocate(totalBytes, SEGMENT_ALIGNMENT_BYTES);
     // Pre-touch native pages so startup demand-paging #PF traps never skew steady-state runs.
     this.dataSegment.fill((byte) 0);
 
+    int numConsumers = config.numConsumers();
     this.consumerCursors = new PaddedSequence[numConsumers];
     for (int i = 0; i < numConsumers; i++) {
-      this.consumerCursors[i] = new PaddedSequence(-1L);
+      this.consumerCursors[i] = new PaddedSequence(INITIAL_CURSOR_VALUE);
     }
   }
 
@@ -110,7 +107,7 @@ public final class V5OffHeapSegmentRing implements AutoCloseable {
       cachedMinConsumerSeq = minSeq;
     }
     long offset = (seq & mask) * FIXED_SLOT_BYTES;
-    writeSyntheticFixedSlot(dataSegment, offset, seq, timestampNs);
+    writeSyntheticFixedSlot(dataSegment, writeCursor.set(offset, seq, timestampNs));
     producerCursor.setRelease(seq);
   }
 
@@ -128,15 +125,16 @@ public final class V5OffHeapSegmentRing implements AutoCloseable {
     }
     final MemorySegment seg = this.dataSegment;
     final int localMask = this.mask;
+    final FixedSlotWriteCursor cursor = this.writeCursor;
     for (long s = startSeq; s <= endSeq; s++) {
       long offset = (s & localMask) * FIXED_SLOT_BYTES;
-      writeSyntheticFixedSlot(seg, offset, s, timestampNs);
+      writeSyntheticFixedSlot(seg, cursor.set(offset, s, timestampNs));
     }
     producerCursor.setRelease(endSeq);
   }
 
   /** Drains up to {@code maxBatch} contiguous off-heap 64B telemetry records zero-copy. */
-  public int drain(int consumerId, long nextSeq, int maxBatch, TelemetrySinkState sink) {
+  public int drain(TelemetrySinkState sink, long nextSeq, int maxBatch) {
     long available = producerCursor.getAcquire();
     int spin = 0;
     while (available < nextSeq) {
@@ -149,24 +147,9 @@ public final class V5OffHeapSegmentRing implements AutoCloseable {
     final int localMask = this.mask;
     for (long s = nextSeq; s <= limit; s++) {
       long offset = (s & localMask) * FIXED_SLOT_BYTES;
-      // Single-pass load of every 64B cache-line field (zero redundant MemorySegment bounds checks)
-      long seq = seg.get(LONG_LE, offset + OFF_SEQ);
-      long ts = seg.get(LONG_LE, offset + OFF_TS);
-      long th = seg.get(LONG_LE, offset + OFF_TRACE_HI);
-      long tl = seg.get(LONG_LE, offset + OFF_TRACE_LO);
-      long span = seg.get(LONG_LE, offset + OFF_SPAN_ID);
-      int svc = seg.get(INT_LE, offset + OFF_SERVICE_ID);
-      int ep = seg.get(INT_LE, offset + OFF_ENDPOINT_ID);
-      int latUs = seg.get(INT_LE, offset + OFF_LATENCY_US);
-      int flags = seg.get(INT_LE, offset + OFF_STATUS_FLAGS);
-      int payloadBytes = seg.get(INT_LE, offset + OFF_PAYLOAD_BYTES);
-      int ptag = seg.get(INT_LE, offset + OFF_PAYLOAD_TAG);
-      long csum =
-          TelemetryEvent.checksumOf(
-              seq, ts, th, tl, span, svc, ep, latUs, flags, payloadBytes, ptag);
-      sink.acceptOffHeap(csum, flags, latUs, payloadBytes);
+      observeFixedSlot(seg, offset, sink);
     }
-    consumerCursors[consumerId].setRelease(limit);
+    consumerCursors[sink.sinkId].setRelease(limit);
     return (int) (limit - nextSeq + 1L);
   }
 

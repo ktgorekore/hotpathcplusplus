@@ -148,8 +148,13 @@ void RunWorkflow1RouteCache(std::size_t num_keys, std::size_t ops_per_thread,
 
     std::array<std::vector<std::vector<PolicyTraceOp>>, 5> traces_by_tc;
     for (std::size_t idx = 0; idx < thread_counts.size(); ++idx) {
-      traces_by_tc[idx] = BuildPolicyTraces(thread_counts[idx], ops_per_thread,
-                                            num_keys, skew, write_pct);
+      traces_by_tc[idx] = BuildPolicyTraces(PolicyTraceOptions{
+          .num_threads = thread_counts[idx],
+          .ops_per_thread = ops_per_thread,
+          .num_keys = num_keys,
+          .skew = skew,
+          .write_pct = write_pct,
+      });
     }
 
     auto bench_engine = [&](const char* label, auto factory) {
@@ -214,8 +219,14 @@ void RunWorkflow1HashControl(std::size_t num_keys, std::size_t ops_per_thread,
       "\n=== WORKFLOW 1 NORMALIZED HASH CONTROL (16T, Zipf_s0.99, keys=%zu) "
       "===\n",
       num_keys);
-  const auto traces = BuildPolicyTraces(16, ops_per_thread, num_keys,
-                                        KeySkewMode::kZipfian099, 5);
+  static constexpr std::size_t kMaxWorkers = 16;
+  const auto traces = BuildPolicyTraces(PolicyTraceOptions{
+      .num_threads = kMaxWorkers,
+      .ops_per_thread = ops_per_thread,
+      .num_keys = num_keys,
+      .skew = KeySkewMode::kZipfian099,
+      .write_pct = kDefaultPolicyWritePct,
+  });
 
   auto run_pair = [&](const char* name, auto def_factory, auto norm_factory) {
     auto m_def = def_factory();
@@ -306,8 +317,13 @@ void RunWorkflow2ConnectionChurn(std::size_t num_keys,
 
     std::array<std::vector<std::vector<ConnectionTraceOp>>, 4> traces_by_tc;
     for (std::size_t idx = 0; idx < thread_counts.size(); ++idx) {
-      traces_by_tc[idx] = BuildConnectionChurnTraces(
-          thread_counts[idx], ops_per_thread, num_keys, skew);
+      traces_by_tc[idx] =
+          BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+              .num_threads = thread_counts[idx],
+              .ops_per_thread = ops_per_thread,
+              .initial_keys = num_keys,
+              .skew = skew,
+          });
     }
 
     auto bench_engine = [&](const char* label, auto factory) {
@@ -367,8 +383,13 @@ void RunWorkflow2Large256B(std::size_t num_keys, std::size_t ops_per_thread,
       "\n=== WORKFLOW 2B LARGE 256B STREAM DIAGNOSTICS CHURN (16T, Uniform, "
       "init=%zu) ===\n",
       num_keys);
-  const auto traces = BuildConnectionChurnTraces(16, ops_per_thread, num_keys,
-                                                 KeySkewMode::kUniform);
+  static constexpr std::size_t kMaxWorkers = 16;
+  const auto traces = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+      .num_threads = kMaxWorkers,
+      .ops_per_thread = ops_per_thread,
+      .initial_keys = num_keys,
+      .skew = KeySkewMode::kUniform,
+  });
 
   auto run_rich = [&](const char* label, auto factory) {
     auto map = factory();
@@ -554,8 +575,15 @@ void RunWorkflow4Ownership(std::size_t num_keys, std::size_t ops_per_thread,
   absl::PrintF(
       "\n=== WORKFLOW 4A RCU SNAPSHOT DIRECTORY (16T, Hot Route Read + "
       "Copy-on-Write Cost) ===\n");
-  const auto hot_read_traces = BuildPolicyTraces(
-      16, ops_per_thread, 65536, KeySkewMode::kHotRoute25Pct, 0);
+  static constexpr std::size_t kMaxWorkers = 16;
+  static constexpr std::size_t kRcuSmallDirectoryKeys = 65536;
+  const auto hot_read_traces = BuildPolicyTraces(PolicyTraceOptions{
+      .num_threads = kMaxWorkers,
+      .ops_per_thread = ops_per_thread,
+      .num_keys = kRcuSmallDirectoryKeys,
+      .skew = KeySkewMode::kHotRoute25Pct,
+      .write_pct = 0,
+  });
 
   {
     RcuSnapshotDirectory<RoutePolicyKey, RoutePolicyValue> rcu(65536 * 2);
@@ -602,8 +630,12 @@ void RunWorkflow4Ownership(std::size_t num_keys, std::size_t ops_per_thread,
 
   // 1. Key-Affine Routed Local (Uniform Churn 50R/25I/25E)
   {
-    const auto raw = BuildConnectionChurnTraces(
-        16, ops_per_thread * 2, num_keys, KeySkewMode::kUniform);
+    const auto raw = BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+        .num_threads = kMaxWorkers,
+        .ops_per_thread = ops_per_thread * 2,
+        .initial_keys = num_keys,
+        .skew = KeySkewMode::kUniform,
+    });
     ShardPerCoreConnectionEngine probe_eng(16, 1024);
     std::vector<std::vector<ConnectionTraceOp>> affine(16);
     for (const auto& vec : raw) {
@@ -658,10 +690,20 @@ void RunWorkflow4Ownership(std::size_t num_keys, std::size_t ops_per_thread,
 
   // 2. Unrouted SPSC Mesh vs. Single-Key Hot Read (where 100% of queries ask
   //    for one hot key across all 16 worker threads)
-  const auto unif_traces = BuildConnectionChurnTraces(
-      16, ops_per_thread, num_keys, KeySkewMode::kUniform);
-  const auto hot25_traces = BuildConnectionChurnTraces(
-      16, ops_per_thread, num_keys, KeySkewMode::kHotRoute25Pct);
+  const auto unif_traces =
+      BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+          .num_threads = kMaxWorkers,
+          .ops_per_thread = ops_per_thread,
+          .initial_keys = num_keys,
+          .skew = KeySkewMode::kUniform,
+      });
+  const auto hot25_traces =
+      BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+          .num_threads = kMaxWorkers,
+          .ops_per_thread = ops_per_thread,
+          .initial_keys = num_keys,
+          .skew = KeySkewMode::kHotRoute25Pct,
+      });
 
   std::vector<std::vector<ConnectionTraceOp>> single_hot_read(
       16, std::vector<ConnectionTraceOp>(
@@ -795,18 +837,28 @@ void RunIsolatedRssAudit(const std::string& engine, std::size_t num_keys) {
 }
 
 /**
+ * @struct PerfSingleOptions
+ * @brief Cohesive parameters selecting a single `16T` `perf stat` workload.
+ */
+struct PerfSingleOptions {
+  std::string engine;
+  std::string workload;
+  std::size_t num_keys = 0;
+  std::size_t ops_per_thread = 0;
+};
+
+/**
  * @brief Runs a single steady-state `16T` workload for unmultiplexed Linux
  *        `perf stat` hardware PMU capture.
- * @param engine Engine identifier (`absl_shared_mtx`, `sharded256_absl`,
- *        `tbb_chm`, `boost_flat`, `folly_simd`, or `shard_per_core`).
- * @param workload Workload identifier (`w1_unif`, `w1_zipf`, `w1_hot`, or
- *        `w2_churn`).
- * @param num_keys Initial map entry count.
- * @param ops_per_thread Target operations executed per worker thread.
+ * @param options Engine, workload, initial key count, and ops per thread.
  */
-void RunPerfSingle(const std::string& engine, const std::string& workload,
-                   std::size_t num_keys, std::size_t ops_per_thread) {
+void RunPerfSingle(const PerfSingleOptions& options) {
+  static constexpr std::size_t kPerfWorkers = 16;
   constexpr std::size_t kTraceChunk = 65536;
+  const std::string& engine = options.engine;
+  const std::string& workload = options.workload;
+  const std::size_t num_keys = options.num_keys;
+  const std::size_t ops_per_thread = options.ops_per_thread;
   const std::size_t passes =
       (engine == "absl_shared_mtx")
           ? 3ULL
@@ -819,9 +871,15 @@ void RunPerfSingle(const std::string& engine, const std::string& workload,
             ? KeySkewMode::kUniform
             : ((workload == "w1_zipf") ? KeySkewMode::kZipfian099
                                        : KeySkewMode::kHotRoute25Pct);
-    const std::uint32_t wp = (workload == "w1_hot") ? 1U : 5U;
-    const auto base_traces =
-        BuildPolicyTraces(16, kTraceChunk, num_keys, skew, wp);
+    const std::uint32_t wp =
+        (workload == "w1_hot") ? 1U : kDefaultPolicyWritePct;
+    const auto base_traces = BuildPolicyTraces(PolicyTraceOptions{
+        .num_threads = kPerfWorkers,
+        .ops_per_thread = kTraceChunk,
+        .num_keys = num_keys,
+        .skew = skew,
+        .write_pct = wp,
+    });
     std::vector<std::vector<PolicyTraceOp>> traces(16);
     for (std::size_t t = 0; t < 16; ++t) {
       traces[t].reserve(kTraceChunk * passes);
@@ -865,8 +923,13 @@ void RunPerfSingle(const std::string& engine, const std::string& workload,
   }
 
   if (workload == "w2_churn") {
-    const auto base_traces = BuildConnectionChurnTraces(
-        16, kTraceChunk, num_keys, KeySkewMode::kUniform);
+    const auto base_traces =
+        BuildConnectionChurnTraces(ConnectionChurnTraceOptions{
+            .num_threads = kPerfWorkers,
+            .ops_per_thread = kTraceChunk,
+            .initial_keys = num_keys,
+            .skew = KeySkewMode::kUniform,
+        });
     std::vector<std::vector<ConnectionTraceOp>> traces(16);
     for (std::size_t t = 0; t < 16; ++t) {
       traces[t].reserve(kTraceChunk * passes);
@@ -978,8 +1041,12 @@ int main(int argc, char** argv) {
   } else if (mode == "rss_isolated") {
     hotpath::episode19::RunIsolatedRssAudit(absl::GetFlag(FLAGS_engine), keys);
   } else if (mode == "perf_single") {
-    hotpath::episode19::RunPerfSingle(absl::GetFlag(FLAGS_engine),
-                                      absl::GetFlag(FLAGS_workload), keys, ops);
+    hotpath::episode19::RunPerfSingle(hotpath::episode19::PerfSingleOptions{
+        .engine = absl::GetFlag(FLAGS_engine),
+        .workload = absl::GetFlag(FLAGS_workload),
+        .num_keys = keys,
+        .ops_per_thread = ops,
+    });
   } else {
     absl::FPrintF(stderr, "Unknown --mode=%s\n", mode);
     return 1;

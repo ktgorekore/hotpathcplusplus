@@ -136,14 +136,13 @@ BENCHMARK_DEFINE_F(BroadcastRingBufferBenchmark, RoundTripZeroCopy)
     producer_->Commit();
 
     // Consume (Zero Copy)
-    FrameHeader header;
-    auto res_or = consumer_->PollZeroCopy(reader, header);
+    auto res_or = consumer_->PollZeroCopy(reader);
     if (!res_or.ok()) {
       state.SkipWithError(res_or.status().ToString().c_str());
       break;
     }
-    benchmark::DoNotOptimize(*res_or);
-    consumer_->Advance(reader, header.TotalFrameSize());
+    benchmark::DoNotOptimize(res_or->payload);
+    consumer_->Advance(reader, res_or->metadata.TotalFrameSize());
   }
 
   consumer_->UnregisterReader(reader);
@@ -180,14 +179,13 @@ BENCHMARK_DEFINE_F(BroadcastRingBufferBenchmark, PollZeroCopyBatch)
     state.ResumeTiming();
 
     for (int i = 0; i < kBatchSize; ++i) {
-      FrameHeader header;
-      auto status = consumer_->PollZeroCopy(reader, header);
-      if (!status.ok()) {
-        state.SkipWithError(status.status().ToString().c_str());
+      auto res_or = consumer_->PollZeroCopy(reader);
+      if (!res_or.ok()) {
+        state.SkipWithError(res_or.status().ToString().c_str());
         break;
       }
-      benchmark::DoNotOptimize(*status);
-      consumer_->Advance(reader, header.TotalFrameSize());
+      benchmark::DoNotOptimize(res_or->payload);
+      consumer_->Advance(reader, res_or->metadata.TotalFrameSize());
     }
   }
 
@@ -224,14 +222,13 @@ BENCHMARK_DEFINE_F(BroadcastRingBufferBenchmark, RoundTripCopy)
     producer_->Commit();
 
     // Consume (Copy)
-    FrameHeader header;
-    auto status = consumer_->PollCopy(reader, header, msg_out);
-    if (!status.ok()) {
-      state.SkipWithError(status.ToString().c_str());
+    auto meta_or = consumer_->PollCopy(reader, &msg_out);
+    if (!meta_or.ok()) {
+      state.SkipWithError(meta_or.status().ToString().c_str());
       break;
     }
     benchmark::DoNotOptimize(msg_out.payload);
-    consumer_->Advance(reader, header.TotalFrameSize());
+    consumer_->Advance(reader, meta_or->TotalFrameSize());
   }
 
   consumer_->UnregisterReader(reader);
@@ -272,7 +269,7 @@ BENCHMARK_DEFINE_F(BroadcastRingBufferBenchmark, PollCopyBatch)
     size_t total_read = 0;
     while (total_read < kBatchSize) {
       auto res =
-          consumer_->PollCopyBatch(reader, kBatchSize - total_read, messages);
+          consumer_->PollCopyBatch(reader, kBatchSize - total_read, &messages);
       if (!res.ok()) {
         state.SkipWithError(res.status().ToString().c_str());
         break;

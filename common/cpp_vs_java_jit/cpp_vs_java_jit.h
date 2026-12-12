@@ -137,35 +137,44 @@ struct Event {
   [[nodiscard]] virtual std::int64_t ProcessNoAlloc() const noexcept = 0;
 };
 
+inline constexpr std::uint8_t kEventTagLimitOrder = 0;
+inline constexpr std::uint8_t kEventTagCancelOrder = 1;
+inline constexpr std::uint8_t kEventTagModifyOrder = 2;
+inline constexpr std::uint8_t kEventTagPeggedOrder = 3;
+inline constexpr std::uint8_t kEventTagMarketHalt = 4;
+inline constexpr int kLimitFeeShift = 10;
+inline constexpr int kModifyFeeShift = 9;
+inline constexpr std::int64_t kPeggedPriceTicksDelta = 2;
+inline constexpr std::int64_t kMarketHaltNotionalMultiplier = 3;
+
+/**
+ * @struct EventSpec
+ * @brief Cohesive parameters specifying a polymorphic or flat market event.
+ */
+struct EventSpec {
+  std::uint8_t type_tag = kEventTagLimitOrder;
+  std::int64_t price = 0;
+  std::int64_t qty = 0;
+  std::uint32_t symbol_id = 0;
+};
+
 /**
  * @brief Cross-TU factory function defined in `cpp_vs_java_jit_oop_tu.cc`
  * (opaque to `benchmark.cc` without Link-Time Optimization).
  *
- * @param type_tag Subclass discriminator (`0` = LimitOrder, `1` = CancelOrder,
- * `2` = ModifyOrder, `3` = PeggedOrder, `4` = MarketHalt).
- * @param price Order price in integer ticks.
- * @param qty Order quantity in lots.
- * @param symbol_id Instrument symbol identifier.
+ * @param spec Cohesive event discriminator, price, quantity, and symbol ID.
  * @return Heap-allocated polymorphic `std::unique_ptr<Event>`.
  */
-[[nodiscard]] std::unique_ptr<Event> MakeEventByType(std::uint8_t type_tag,
-                                                     std::int64_t price,
-                                                     std::int64_t qty,
-                                                     std::uint32_t symbol_id);
+[[nodiscard]] std::unique_ptr<Event> MakeEventByType(EventSpec spec);
 
 /**
  * @brief Constructs a polymorphic `Event` subclass in-place inside `arena_slot`
  * using placement `new` across a translation unit boundary.
  *
  * @param arena_slot Aligned storage buffer of at least `sizeof(Event)` bytes.
- * @param type_tag Subclass discriminator (`0..4`).
- * @param price Order price in integer ticks.
- * @param qty Order quantity in lots.
- * @param symbol_id Instrument symbol identifier.
+ * @param spec Cohesive event discriminator, price, quantity, and symbol ID.
  */
-void ConstructEventInPlace(void* arena_slot, std::uint8_t type_tag,
-                           std::int64_t price, std::int64_t qty,
-                           std::uint32_t symbol_id);
+void ConstructEventInPlace(void* arena_slot, EventSpec spec);
 
 /**
  * @brief Flat value struct for idiomatic Hot-Path C++20 (zero vptr, zero heap
@@ -185,16 +194,17 @@ struct FlatEvent {
   [[nodiscard]] [[gnu::always_inline]] inline std::int64_t ProcessInline()
       const noexcept {
     switch (type_tag) {
-      case 0:  // LimitOrderEvent (99.9% hot in monomorphic profile)
-        return (price * qty) - ((price * qty) >> 10);
-      case 1:  // CancelOrderEvent
+      case kEventTagLimitOrder:
+        return (price * qty) - ((price * qty) >> kLimitFeeShift);
+      case kEventTagCancelOrder:
         return -(price * qty);
-      case 2:  // ModifyOrderEvent
-        return (price * (qty + 1)) - ((price * qty) >> 9);
-      case 3:  // PeggedOrderEvent
-        return (price + 2) * qty;
-      default:  // MarketHaltEvent (rare emergency packet)
-        return (price * qty * 3) ^ static_cast<std::int64_t>(symbol_id);
+      case kEventTagModifyOrder:
+        return (price * (qty + 1)) - ((price * qty) >> kModifyFeeShift);
+      case kEventTagPeggedOrder:
+        return (price + kPeggedPriceTicksDelta) * qty;
+      default:
+        return (price * qty * kMarketHaltNotionalMultiplier) ^
+               static_cast<std::int64_t>(symbol_id);
     }
   }
 };

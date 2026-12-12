@@ -66,39 +66,57 @@ inline void DoNotOptimize(T& val) {
 }
 
 /**
- * @brief Logs a formatted throughput row via Abseil `LOG(INFO)`.
- * @param label Human-readable workload/engine label.
- * @param total_ms Elapsed total milliseconds.
- * @param total_ops Total completed operations.
- * @param checksum Verification checksum proving bit-for-bit parity.
+ * @struct RateRowSummary
+ * @brief Cohesive throughput summary row logged for lookup/lifecycle timings.
  */
-void LogRateRow(std::string_view label, double total_ms, std::size_t total_ops,
-                std::uint64_t checksum) {
+struct RateRowSummary {
+  std::string_view label;
+  double total_ms = 0.0;
+  std::size_t total_ops = 0;
+  std::uint64_t checksum = 0;
+};
+
+/**
+ * @struct SweepRowSummary
+ * @brief Cohesive full-table sweep summary row logged for iteration timings.
+ */
+struct SweepRowSummary {
+  std::string_view label;
+  double total_ms = 0.0;
+  std::size_t sweeps = 0;
+  std::size_t live_entries = 0;
+  std::uint64_t checksum = 0;
+};
+
+/**
+ * @brief Logs a formatted throughput row via Abseil `LOG(INFO)`.
+ * @param row Cohesive throughput summary row.
+ */
+void LogRateRow(const RateRowSummary& row) {
+  static constexpr double kNsPerMs = 1'000'000.0;
+  static constexpr double kMillionOpsPerMsScale = 1'000.0;
   const double ns_per_op =
-      (total_ms * 1'000'000.0) / static_cast<double>(total_ops);
-  const double mops = static_cast<double>(total_ops) / (total_ms * 1'000.0);
+      (row.total_ms * kNsPerMs) / static_cast<double>(row.total_ops);
+  const double mops = static_cast<double>(row.total_ops) /
+                      (row.total_ms * kMillionOpsPerMsScale);
   LOG(INFO) << absl::StrFormat(
-      "%-46s | %7.2f ns/op | %7.2f M/s | checksum=0x%x", label, ns_per_op, mops,
-      checksum);
+      "%-46s | %7.2f ns/op | %7.2f M/s | checksum=0x%x", row.label, ns_per_op,
+      mops, row.checksum);
 }
 
 /**
  * @brief Logs a formatted full-table iteration sweep row via Abseil
  * `LOG(INFO)`.
- * @param label Human-readable workload/engine label.
- * @param total_ms Elapsed total milliseconds across all sweeps.
- * @param sweeps Number of full-table sweeps executed.
- * @param live_entries Number of live entries visited per sweep.
- * @param checksum Verification checksum proving bit-for-bit parity.
+ * @param row Cohesive sweep summary row.
  */
-void LogSweepRow(std::string_view label, double total_ms, std::size_t sweeps,
-                 std::size_t live_entries, std::uint64_t checksum) {
-  const double ms_per_sweep = total_ms / static_cast<double>(sweeps);
-  const double mops =
-      static_cast<double>(sweeps * live_entries) / (total_ms * 1'000.0);
+void LogSweepRow(const SweepRowSummary& row) {
+  static constexpr double kMillionOpsPerMsScale = 1'000.0;
+  const double ms_per_sweep = row.total_ms / static_cast<double>(row.sweeps);
+  const double mops = static_cast<double>(row.sweeps * row.live_entries) /
+                      (row.total_ms * kMillionOpsPerMsScale);
   LOG(INFO) << absl::StrFormat(
-      "%-46s | %7.2f ms/swp | %7.2f M/s | checksum=0x%x", label, ms_per_sweep,
-      mops, checksum);
+      "%-46s | %7.2f ms/swp | %7.2f M/s | checksum=0x%x", row.label,
+      ms_per_sweep, mops, row.checksum);
 }
 
 // -----------------------------------------------------------------------------
@@ -106,31 +124,43 @@ void LogSweepRow(std::string_view label, double total_ms, std::size_t sweeps,
 // -----------------------------------------------------------------------------
 
 /**
+ * @struct RouteLookupBatchSpec
+ * @brief Query batch and label parameters for route-table lookup timing.
+ */
+struct RouteLookupBatchSpec {
+  std::string_view label;
+  absl::Span<const std::string_view> queries;
+  std::size_t iters = 0;
+};
+
+/**
  * @brief Times repeated batches of route-table lookups and logs throughput.
  * @tparam MapT Route table container type.
  * @tparam FindFn Lookup kernel `(const MapT&, const string_view*, size_t)`.
- * @param label Formatted row label.
+ * @param spec Label, zero-copy route query span, and iteration count.
  * @param map Populated route table.
- * @param queries Span of zero-copy route slices.
- * @param iters Number of timed batch passes.
  * @param find_fn Lookup kernel functor.
  */
 template <typename MapT, typename FindFn>
-void TimeRouteLookups(std::string_view label, const MapT& map,
-                      absl::Span<const std::string_view> queries,
-                      std::size_t iters, FindFn&& find_fn) {
-  const std::string_view* q_ptr = queries.data();
-  const std::size_t q_len = queries.size();
+void TimeRouteLookups(const RouteLookupBatchSpec& spec, const MapT& map,
+                      FindFn&& find_fn) {
+  const std::string_view* q_ptr = spec.queries.data();
+  const std::size_t q_len = spec.queries.size();
   std::uint64_t sink = find_fn(map, q_ptr, q_len);
   const auto t0 = Clock::now();
-  for (std::size_t i = 0; i < iters; ++i) {
+  for (std::size_t i = 0; i < spec.iters; ++i) {
     DoNotOptimize(q_ptr);
     sink += find_fn(map, q_ptr, q_len);
     DoNotOptimize(sink);
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  LogRateRow(label, ms, iters * q_len, sink);
+  LogRateRow(RateRowSummary{
+      .label = spec.label,
+      .total_ms = ms,
+      .total_ops = spec.iters * q_len,
+      .checksum = sink,
+  });
 }
 
 /**
@@ -155,64 +185,48 @@ void RunStory1All(std::size_t iters) {
   const auto m_f14_val = BuildAgedRouteMap<FollyF14ValueRouteMap>(ds);
   const auto m_boost = BuildAgedRouteMap<BoostFlatRouteMap>(ds);
 
+  auto time_stream = [&](absl::Span<const std::string_view> queries) {
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"std::unordered_map (Default, tmp std::string)",
+                             queries, iters},
+        m_std_def, Ep16StdDefaultFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"std::unordered_map (C++20 is_transparent)",
+                             queries, iters},
+        m_std_tr, Ep16StdTransparentFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"std::unordered_map (noexcept hash trap!)",
+                             queries, iters},
+        m_std_tr_noex, Ep16StdTransparentNoexceptFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"std::pmr::unordered_map (Monotonic Arena)",
+                             queries, iters},
+        *pmr.map, Ep16PmrTransparentFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"absl::flat_hash_map (16-way SwissTable)", queries,
+                             iters},
+        m_absl, Ep16AbslFlatFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"folly::F14FastMap (14-way F14VectorMap)", queries,
+                             iters},
+        m_f14_fast, Ep16FollyF14FastFindRoute);
+    TimeRouteLookups(RouteLookupBatchSpec{"folly::F14ValueMap (14-way inline)",
+                                          queries, iters},
+                     m_f14_val, Ep16FollyF14ValueFindRoute);
+    TimeRouteLookups(
+        RouteLookupBatchSpec{"boost::unordered_flat_map (15-way + ofw)",
+                             queries, iters},
+        m_boost, Ep16BoostFlatFindRoute);
+  };
+
   LOG(INFO) << "--- 1A. Zipfian s=0.99 Hot Skew (70% Hit / 30% 404 Miss) ---";
-  TimeRouteLookups("std::unordered_map (Default, tmp std::string)", m_std_def,
-                   ds.queries_zipf_70_30, iters, Ep16StdDefaultFindRoute);
-  TimeRouteLookups("std::unordered_map (C++20 is_transparent)", m_std_tr,
-                   ds.queries_zipf_70_30, iters, Ep16StdTransparentFindRoute);
-  TimeRouteLookups("std::unordered_map (noexcept hash trap!)", m_std_tr_noex,
-                   ds.queries_zipf_70_30, iters,
-                   Ep16StdTransparentNoexceptFindRoute);
-  TimeRouteLookups("std::pmr::unordered_map (Monotonic Arena)", *pmr.map,
-                   ds.queries_zipf_70_30, iters, Ep16PmrTransparentFindRoute);
-  TimeRouteLookups("absl::flat_hash_map (16-way SwissTable)", m_absl,
-                   ds.queries_zipf_70_30, iters, Ep16AbslFlatFindRoute);
-  TimeRouteLookups("folly::F14FastMap (14-way F14VectorMap)", m_f14_fast,
-                   ds.queries_zipf_70_30, iters, Ep16FollyF14FastFindRoute);
-  TimeRouteLookups("folly::F14ValueMap (14-way inline)", m_f14_val,
-                   ds.queries_zipf_70_30, iters, Ep16FollyF14ValueFindRoute);
-  TimeRouteLookups("boost::unordered_flat_map (15-way + ofw)", m_boost,
-                   ds.queries_zipf_70_30, iters, Ep16BoostFlatFindRoute);
+  time_stream(ds.queries_zipf_70_30);
 
   LOG(INFO) << "--- 1B. Uniform Aged-Heap (70% Hit / 30% 404 Miss) ---";
-  TimeRouteLookups("std::unordered_map (Default, tmp std::string)", m_std_def,
-                   ds.queries_uniform_70_30, iters, Ep16StdDefaultFindRoute);
-  TimeRouteLookups("std::unordered_map (C++20 is_transparent)", m_std_tr,
-                   ds.queries_uniform_70_30, iters,
-                   Ep16StdTransparentFindRoute);
-  TimeRouteLookups("std::unordered_map (noexcept hash trap!)", m_std_tr_noex,
-                   ds.queries_uniform_70_30, iters,
-                   Ep16StdTransparentNoexceptFindRoute);
-  TimeRouteLookups("std::pmr::unordered_map (Monotonic Arena)", *pmr.map,
-                   ds.queries_uniform_70_30, iters,
-                   Ep16PmrTransparentFindRoute);
-  TimeRouteLookups("absl::flat_hash_map (16-way SwissTable)", m_absl,
-                   ds.queries_uniform_70_30, iters, Ep16AbslFlatFindRoute);
-  TimeRouteLookups("folly::F14FastMap (14-way F14VectorMap)", m_f14_fast,
-                   ds.queries_uniform_70_30, iters, Ep16FollyF14FastFindRoute);
-  TimeRouteLookups("folly::F14ValueMap (14-way inline)", m_f14_val,
-                   ds.queries_uniform_70_30, iters, Ep16FollyF14ValueFindRoute);
-  TimeRouteLookups("boost::unordered_flat_map (15-way + ofw)", m_boost,
-                   ds.queries_uniform_70_30, iters, Ep16BoostFlatFindRoute);
+  time_stream(ds.queries_uniform_70_30);
 
   LOG(INFO) << "--- 1C. 100% Negative Misses (Bot Scans / 404 Flood) ---";
-  TimeRouteLookups("std::unordered_map (Default, tmp std::string)", m_std_def,
-                   ds.queries_100_miss, iters, Ep16StdDefaultFindRoute);
-  TimeRouteLookups("std::unordered_map (C++20 is_transparent)", m_std_tr,
-                   ds.queries_100_miss, iters, Ep16StdTransparentFindRoute);
-  TimeRouteLookups("std::unordered_map (noexcept hash trap!)", m_std_tr_noex,
-                   ds.queries_100_miss, iters,
-                   Ep16StdTransparentNoexceptFindRoute);
-  TimeRouteLookups("std::pmr::unordered_map (Monotonic Arena)", *pmr.map,
-                   ds.queries_100_miss, iters, Ep16PmrTransparentFindRoute);
-  TimeRouteLookups("absl::flat_hash_map (16-way SwissTable)", m_absl,
-                   ds.queries_100_miss, iters, Ep16AbslFlatFindRoute);
-  TimeRouteLookups("folly::F14FastMap (14-way F14VectorMap)", m_f14_fast,
-                   ds.queries_100_miss, iters, Ep16FollyF14FastFindRoute);
-  TimeRouteLookups("folly::F14ValueMap (14-way inline)", m_f14_val,
-                   ds.queries_100_miss, iters, Ep16FollyF14ValueFindRoute);
-  TimeRouteLookups("boost::unordered_flat_map (15-way + ofw)", m_boost,
-                   ds.queries_100_miss, iters, Ep16BoostFlatFindRoute);
+  time_stream(ds.queries_100_miss);
 }
 
 /**
@@ -244,13 +258,18 @@ void RunNoexceptHashTrapDemo(std::size_t iters) {
       ds.queries_uniform_70_30.size());
   DoNotOptimize(warm_sink);
 
-  TimeRouteLookups("std::unordered_map (default, heap allocs)", m_std_def,
-                   ds.queries_100_miss, iters, Ep16StdDefaultFindRoute);
-  TimeRouteLookups("std::unordered_map (transparent, cached)", m_std_tr,
-                   ds.queries_100_miss, iters, Ep16StdTransparentFindRoute);
-  TimeRouteLookups("std::unordered_map (transparent + noexcept!)",
-                   m_std_tr_noex, ds.queries_100_miss, iters,
-                   Ep16StdTransparentNoexceptFindRoute);
+  TimeRouteLookups(
+      RouteLookupBatchSpec{"std::unordered_map (default, heap allocs)",
+                           ds.queries_100_miss, iters},
+      m_std_def, Ep16StdDefaultFindRoute);
+  TimeRouteLookups(
+      RouteLookupBatchSpec{"std::unordered_map (transparent, cached)",
+                           ds.queries_100_miss, iters},
+      m_std_tr, Ep16StdTransparentFindRoute);
+  TimeRouteLookups(
+      RouteLookupBatchSpec{"std::unordered_map (transparent + noexcept!)",
+                           ds.queries_100_miss, iters},
+      m_std_tr_noex, Ep16StdTransparentNoexceptFindRoute);
 }
 
 /**
@@ -276,23 +295,31 @@ void RunSharedHasherControl(std::size_t iters) {
   LOG(INFO) << "=== Story 1 Shared-Hasher Control (Identical "
                "std::hash<std::string_view>) ===";
   LOG(INFO) << "--- Zipfian 70/30 (Normalized std::hash) ---";
-  TimeRouteLookups("std::unordered_map (std::hash)", m_std,
-                   ds.queries_zipf_70_30, iters, Ep16StdTransparentFindRoute);
-  TimeRouteLookups("absl::flat_hash_map (std::hash)", m_absl,
-                   ds.queries_zipf_70_30, iters, find_generic);
-  TimeRouteLookups("folly::F14FastMap (std::hash)", m_f14,
-                   ds.queries_zipf_70_30, iters, find_generic);
-  TimeRouteLookups("boost::unordered_flat_map (std::hash)", m_boost,
-                   ds.queries_zipf_70_30, iters, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"std::unordered_map (std::hash)",
+                                        ds.queries_zipf_70_30, iters},
+                   m_std, Ep16StdTransparentFindRoute);
+  TimeRouteLookups(RouteLookupBatchSpec{"absl::flat_hash_map (std::hash)",
+                                        ds.queries_zipf_70_30, iters},
+                   m_absl, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"folly::F14FastMap (std::hash)",
+                                        ds.queries_zipf_70_30, iters},
+                   m_f14, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"boost::unordered_flat_map (std::hash)",
+                                        ds.queries_zipf_70_30, iters},
+                   m_boost, find_generic);
   LOG(INFO) << "--- 100% 404 Misses (Normalized std::hash) ---";
-  TimeRouteLookups("std::unordered_map (std::hash)", m_std, ds.queries_100_miss,
-                   iters, Ep16StdTransparentFindRoute);
-  TimeRouteLookups("absl::flat_hash_map (std::hash)", m_absl,
-                   ds.queries_100_miss, iters, find_generic);
-  TimeRouteLookups("folly::F14FastMap (std::hash)", m_f14, ds.queries_100_miss,
-                   iters, find_generic);
-  TimeRouteLookups("boost::unordered_flat_map (std::hash)", m_boost,
-                   ds.queries_100_miss, iters, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"std::unordered_map (std::hash)",
+                                        ds.queries_100_miss, iters},
+                   m_std, Ep16StdTransparentFindRoute);
+  TimeRouteLookups(RouteLookupBatchSpec{"absl::flat_hash_map (std::hash)",
+                                        ds.queries_100_miss, iters},
+                   m_absl, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"folly::F14FastMap (std::hash)",
+                                        ds.queries_100_miss, iters},
+                   m_f14, find_generic);
+  TimeRouteLookups(RouteLookupBatchSpec{"boost::unordered_flat_map (std::hash)",
+                                        ds.queries_100_miss, iters},
+                   m_boost, find_generic);
 }
 
 // -----------------------------------------------------------------------------
@@ -316,7 +343,12 @@ void TimeSmallLifecycle(std::string_view label, std::size_t requests, Fn&& fn) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  LogRateRow(label, ms, requests, sink);
+  LogRateRow(RateRowSummary{
+      .label = label,
+      .total_ms = ms,
+      .total_ops = requests,
+      .checksum = sink,
+  });
 }
 
 /**
@@ -378,10 +410,11 @@ void RunStory2All(std::size_t requests) {
 template <typename MapT, typename FactoryFn>
 void MeasureIsolatedRss(std::string_view label, std::size_t count,
                         FactoryFn&& make_val) {
-  const LargeValueDataset ds = BuildLargeValueDataset(count, 1024);
-  std::uint64_t rss0 = 0;
-  std::uint64_t hwm0 = 0;
-  ReadProcessMemoryBytes(rss0, hwm0);
+  static constexpr std::size_t kRssDatasetQueries = 1024;
+  static constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+  const LargeValueDataset ds =
+      BuildLargeValueDataset(count, kRssDatasetQueries);
+  const ProcessMemoryBytes mem0 = ReadProcessMemoryBytes();
 
   MapT map;
   map.reserve(ds.keys.size());
@@ -391,11 +424,11 @@ void MeasureIsolatedRss(std::string_view label, std::size_t count,
   std::size_t sz = map.size();
   DoNotOptimize(sz);
 
-  std::uint64_t rss1 = 0;
-  std::uint64_t hwm1 = 0;
-  ReadProcessMemoryBytes(rss1, hwm1);
-  const std::uint64_t delta = rss1 > rss0 ? (rss1 - rss0) : 0ULL;
-  const double mib = static_cast<double>(delta) / (1024.0 * 1024.0);
+  const ProcessMemoryBytes mem1 = ReadProcessMemoryBytes();
+  const std::uint64_t delta = mem1.rss_bytes > mem0.rss_bytes
+                                  ? (mem1.rss_bytes - mem0.rss_bytes)
+                                  : 0ULL;
+  const double mib = static_cast<double>(delta) / kBytesPerMiB;
   const double b_per_entry =
       static_cast<double>(delta) / static_cast<double>(count);
   LOG(INFO) << absl::StrFormat("%-48s | RSS=%6.1f MiB | %6.1f B/entry", label,
@@ -414,10 +447,11 @@ void MeasureIsolatedRss(std::string_view label, std::size_t count,
 template <typename ValueT, typename FactoryFn>
 void MeasureIsolatedUniquePtrRss(std::string_view label, std::size_t count,
                                  FactoryFn&& make_val) {
-  const LargeValueDataset ds = BuildLargeValueDataset(count, 1024);
-  std::uint64_t rss0 = 0;
-  std::uint64_t hwm0 = 0;
-  ReadProcessMemoryBytes(rss0, hwm0);
+  static constexpr std::size_t kRssDatasetQueries = 1024;
+  static constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+  const LargeValueDataset ds =
+      BuildLargeValueDataset(count, kRssDatasetQueries);
+  const ProcessMemoryBytes mem0 = ReadProcessMemoryBytes();
 
   absl::flat_hash_map<std::uint64_t, std::unique_ptr<ValueT>> map;
   map.reserve(ds.keys.size());
@@ -427,11 +461,11 @@ void MeasureIsolatedUniquePtrRss(std::string_view label, std::size_t count,
   std::size_t sz = map.size();
   DoNotOptimize(sz);
 
-  std::uint64_t rss1 = 0;
-  std::uint64_t hwm1 = 0;
-  ReadProcessMemoryBytes(rss1, hwm1);
-  const std::uint64_t delta = rss1 > rss0 ? (rss1 - rss0) : 0ULL;
-  const double mib = static_cast<double>(delta) / (1024.0 * 1024.0);
+  const ProcessMemoryBytes mem1 = ReadProcessMemoryBytes();
+  const std::uint64_t delta = mem1.rss_bytes > mem0.rss_bytes
+                                  ? (mem1.rss_bytes - mem0.rss_bytes)
+                                  : 0ULL;
+  const double mib = static_cast<double>(delta) / kBytesPerMiB;
   const double b_per_entry =
       static_cast<double>(delta) / static_cast<double>(count);
   LOG(INFO) << absl::StrFormat("%-48s | RSS=%6.1f MiB | %6.1f B/entry", label,
@@ -439,49 +473,69 @@ void MeasureIsolatedUniquePtrRss(std::string_view label, std::size_t count,
 }
 
 /**
+ * @struct LargeLookupBatchSpec
+ * @brief Query span and iteration parameters for 64-bit key lookup timings.
+ */
+struct LargeLookupBatchSpec {
+  std::string label;
+  absl::Span<const std::uint64_t> queries;
+  std::size_t iters = 0;
+};
+
+/**
+ * @struct LargeIterSpec
+ * @brief Label and iteration count for full-table iteration sweeps.
+ */
+struct LargeIterSpec {
+  std::string label;
+  std::size_t iters = 0;
+};
+
+/**
  * @brief Times repeated batches of large-value lookups and logs throughput.
  * @tparam MapT Target hash map container type.
  * @tparam FindFn Lookup kernel taking `(const MapT&, absl::Span<const
  * uint64_t>)`.
- * @param label Formatted row label.
+ * @param spec Label, 64-bit query span, and timed batch iteration count.
  * @param map Populated map.
- * @param queries Span of 64-bit lookup keys.
- * @param iters Number of timed batch passes.
  * @param find_fn Lookup kernel callable.
  */
 template <typename MapT, typename FindFn>
-void TimeLargeLookup(std::string_view label, const MapT& map,
-                     absl::Span<const std::uint64_t> queries, std::size_t iters,
+void TimeLargeLookup(const LargeLookupBatchSpec& spec, const MapT& map,
                      FindFn&& find_fn) {
-  const std::uint64_t* q_ptr = queries.data();
-  const std::size_t q_len = queries.size();
-  std::uint64_t sink = find_fn(map, queries);
+  const std::uint64_t* q_ptr = spec.queries.data();
+  const std::size_t q_len = spec.queries.size();
+  std::uint64_t sink = find_fn(map, spec.queries);
   const auto t0 = Clock::now();
-  for (std::size_t i = 0; i < iters; ++i) {
+  for (std::size_t i = 0; i < spec.iters; ++i) {
     DoNotOptimize(q_ptr);
     sink += find_fn(map, absl::MakeConstSpan(q_ptr, q_len));
     DoNotOptimize(sink);
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  LogRateRow(label, ms, iters * q_len, sink);
+  LogRateRow(RateRowSummary{
+      .label = spec.label,
+      .total_ms = ms,
+      .total_ops = spec.iters * q_len,
+      .checksum = sink,
+  });
 }
 
 /**
  * @brief Times repeated full-table iteration sweeps and logs latency/rate.
  * @tparam MapT Target hash map container type.
  * @tparam IterFn Sweep kernel taking `const MapT&`.
- * @param label Formatted row label.
+ * @param spec Label and timed sweep count.
  * @param map Populated map.
- * @param iters Number of timed sweeps.
  * @param iter_fn Sweep kernel callable.
  */
 template <typename MapT, typename IterFn>
-void TimeLargeIter(std::string_view label, const MapT& map, std::size_t iters,
+void TimeLargeIter(const LargeIterSpec& spec, const MapT& map,
                    IterFn&& iter_fn) {
   std::uint64_t sink = iter_fn(map);
   const auto t0 = Clock::now();
-  for (std::size_t i = 0; i < iters; ++i) {
+  for (std::size_t i = 0; i < spec.iters; ++i) {
     const auto* ptr = &map;
     DoNotOptimize(ptr);
     sink += iter_fn(*ptr);
@@ -489,7 +543,13 @@ void TimeLargeIter(std::string_view label, const MapT& map, std::size_t iters,
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  LogSweepRow(label, ms, iters, map.size(), sink);
+  LogSweepRow(SweepRowSummary{
+      .label = spec.label,
+      .total_ms = ms,
+      .sweeps = spec.iters,
+      .live_entries = map.size(),
+      .checksum = sink,
+  });
 }
 
 /**
@@ -505,10 +565,12 @@ void RunStory3And5Perf(std::size_t iters) {
 
   auto run_conn = [&]<typename MapT>(std::string_view name) {
     const auto map = BuildAgedValueMap<MapT>(ds, MakeConnectionMetadata);
-    TimeLargeLookup(absl::StrCat(name, " (80/20)"), map, ds.queries_80_20,
-                    iters, FindConnectionBatch<MapT>);
-    TimeLargeLookup(absl::StrCat(name, " (100% Miss)"), map,
-                    ds.queries_100_miss, iters, FindConnectionBatch<MapT>);
+    TimeLargeLookup(LargeLookupBatchSpec{absl::StrCat(name, " (80/20)"),
+                                         ds.queries_80_20, iters},
+                    map, FindConnectionBatch<MapT>);
+    TimeLargeLookup(LargeLookupBatchSpec{absl::StrCat(name, " (100% Miss)"),
+                                         ds.queries_100_miss, iters},
+                    map, FindConnectionBatch<MapT>);
   };
 
   run_conn.template
@@ -538,20 +600,24 @@ void RunStory3And5Perf(std::size_t iters) {
   {
     const auto map = BuildAgedUniquePtrFlatMap<ConnectionMetadata>(
         ds, MakeConnectionMetadata);
-    TimeLargeLookup("absl::flat<K, unique_ptr<V>> (80/20)", map,
-                    ds.queries_80_20, iters, FindConnectionUniquePtrBatch);
-    TimeLargeLookup("absl::flat<K, unique_ptr<V>> (100% Miss)", map,
-                    ds.queries_100_miss, iters, FindConnectionUniquePtrBatch);
+    TimeLargeLookup(LargeLookupBatchSpec{"absl::flat<K, unique_ptr<V>> (80/20)",
+                                         ds.queries_80_20, iters},
+                    map, FindConnectionUniquePtrBatch);
+    TimeLargeLookup(
+        LargeLookupBatchSpec{"absl::flat<K, unique_ptr<V>> (100% Miss)",
+                             ds.queries_100_miss, iters},
+        map, FindConnectionUniquePtrBatch);
   }
 
   LOG(INFO) << "=== Story 3B: 1M UpstreamEndpointProfile (256B) Full-Table "
                "Flush & Lookups ===";
   auto run_ep = [&]<typename MapT>(std::string_view name) {
     const auto map = BuildAgedValueMap<MapT>(ds, MakeEndpointProfile);
-    TimeLargeIter(absl::StrCat(name, " (Iter 1M x 256B)"), map, iters,
-                  IterEndpointMap<MapT>);
-    TimeLargeLookup(absl::StrCat(name, " (80/20 256B)"), map, ds.queries_80_20,
-                    iters, FindEndpointBatch<MapT>);
+    TimeLargeIter(LargeIterSpec{absl::StrCat(name, " (Iter 1M x 256B)"), iters},
+                  map, IterEndpointMap<MapT>);
+    TimeLargeLookup(LargeLookupBatchSpec{absl::StrCat(name, " (80/20 256B)"),
+                                         ds.queries_80_20, iters},
+                    map, FindEndpointBatch<MapT>);
   };
   run_ep.template
   operator()<std::unordered_map<std::uint64_t, UpstreamEndpointProfile>>(
@@ -571,10 +637,13 @@ void RunStory3And5Perf(std::size_t iters) {
   {
     const auto map = BuildAgedUniquePtrFlatMap<UpstreamEndpointProfile>(
         ds, MakeEndpointProfile);
-    TimeLargeIter("absl::flat<K, unique_ptr<V>> (Iter 1M x 256B)", map, iters,
-                  IterEndpointUniquePtrMap);
-    TimeLargeLookup("absl::flat<K, unique_ptr<V>> (80/20 256B)", map,
-                    ds.queries_80_20, iters, FindEndpointUniquePtrBatch);
+    TimeLargeIter(
+        LargeIterSpec{"absl::flat<K, unique_ptr<V>> (Iter 1M x 256B)", iters},
+        map, IterEndpointUniquePtrMap);
+    TimeLargeLookup(
+        LargeLookupBatchSpec{"absl::flat<K, unique_ptr<V>> (80/20 256B)",
+                             ds.queries_80_20, iters},
+        map, FindEndpointUniquePtrBatch);
   }
 }
 
@@ -583,19 +652,30 @@ void RunStory3And5Perf(std::size_t iters) {
 // -----------------------------------------------------------------------------
 
 /**
+ * @struct ChurnEngineRunOptions
+ * @brief Execution options for a steady-state sliding-window churn run.
+ */
+struct ChurnEngineRunOptions {
+  std::string_view label;
+  std::size_t lookup_iters = 8;
+  bool print_full_summary = true;
+};
+
+/**
  * @brief Executes steady-state sliding-window `erase(oldest) + emplace(newest)`
  *        churn on one hash-map engine, capturing pre/post-churn lookup drift
  *        and optional per-operation tail latency percentiles.
  * @tparam MapT Target hash map type mapping `uint64_t` to `CompactFlowStats`.
- * @param label Human-readable engine label.
+ * @param options Engine label, pre/post lookup iteration count, and summary
+ * flag.
  * @param ds Pre-built `ChurnWorkloadDataset`.
- * @param lookup_iters Number of lookup passes before and after churn.
- * @param print_full_summary True to record per-cycle latency percentiles.
  */
 template <typename MapT>
-void RunSingleChurnEngine(std::string_view label,
-                          const ChurnWorkloadDataset& ds,
-                          std::size_t lookup_iters, bool print_full_summary) {
+void RunSingleChurnEngine(const ChurnEngineRunOptions& options,
+                          const ChurnWorkloadDataset& ds) {
+  const std::string_view label = options.label;
+  const std::size_t lookup_iters = options.lookup_iters;
+  const bool print_full_summary = options.print_full_summary;
   MapT map;
   map.reserve(ds.live_count);
   for (std::size_t i = 0; i < ds.live_count; ++i) {
@@ -698,17 +778,28 @@ void RunStory4All(std::size_t churn_ops) {
         "Cycles ===",
         band_label, live_count, churn_ops);
 
+    static constexpr std::size_t kChurnSummaryLookupIters = 8;
     RunSingleChurnEngine<std::unordered_map<std::uint64_t, CompactFlowStats>>(
-        "std::unordered_map", ds, 8, true);
+        ChurnEngineRunOptions{"std::unordered_map", kChurnSummaryLookupIters,
+                              true},
+        ds);
     RunSingleChurnEngine<absl::flat_hash_map<std::uint64_t, CompactFlowStats>>(
-        "absl::flat_hash_map (Tombstones)", ds, 8, true);
+        ChurnEngineRunOptions{"absl::flat_hash_map (Tombstones)",
+                              kChurnSummaryLookupIters, true},
+        ds);
     RunSingleChurnEngine<folly::F14ValueMap<std::uint64_t, CompactFlowStats>>(
-        "folly::F14ValueMap (RefCnt Ofw)", ds, 8, true);
+        ChurnEngineRunOptions{"folly::F14ValueMap (RefCnt Ofw)",
+                              kChurnSummaryLookupIters, true},
+        ds);
     RunSingleChurnEngine<folly::F14FastMap<std::uint64_t, CompactFlowStats>>(
-        "folly::F14FastMap (Vector+Ofw)", ds, 8, true);
+        ChurnEngineRunOptions{"folly::F14FastMap (Vector+Ofw)",
+                              kChurnSummaryLookupIters, true},
+        ds);
     RunSingleChurnEngine<
         boost::unordered_flat_map<std::uint64_t, CompactFlowStats>>(
-        "boost::unordered_flat_map (Ofw)", ds, 8, true);
+        ChurnEngineRunOptions{"boost::unordered_flat_map (Ofw)",
+                              kChurnSummaryLookupIters, true},
+        ds);
   };
 
   // Band A: 780K live -> absl 74.4%, boost 79.3%, F14Value 85.0% (F14Vector
@@ -779,27 +870,28 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
     const std::size_t n_it = iters > 0 ? iters : 20;
     const bool miss_only = absl::StrContains(mode, "_miss");
     const auto& q = miss_only ? ds.queries_100_miss : ds.queries_zipf_70_30;
+    const RouteLookupBatchSpec spec{mode, q, n_it};
     if (absl::StrContains(mode, "std_def")) {
       const auto m = BuildAgedRouteMap<StdRouteMapDefault>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16StdDefaultFindRoute);
+      TimeRouteLookups(spec, m, Ep16StdDefaultFindRoute);
     } else if (absl::StrContains(mode, "std_tr")) {
       const auto m = BuildAgedRouteMap<StdRouteMapTransparent>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16StdTransparentFindRoute);
+      TimeRouteLookups(spec, m, Ep16StdTransparentFindRoute);
     } else if (absl::StrContains(mode, "pmr")) {
       const auto h = BuildPmrRouteMap(ds);
-      TimeRouteLookups(mode, *h.map, q, n_it, Ep16PmrTransparentFindRoute);
+      TimeRouteLookups(spec, *h.map, Ep16PmrTransparentFindRoute);
     } else if (absl::StrContains(mode, "absl")) {
       const auto m = BuildAgedRouteMap<AbslFlatRouteMap>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16AbslFlatFindRoute);
+      TimeRouteLookups(spec, m, Ep16AbslFlatFindRoute);
     } else if (absl::StrContains(mode, "f14_fast")) {
       const auto m = BuildAgedRouteMap<FollyF14FastRouteMap>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16FollyF14FastFindRoute);
+      TimeRouteLookups(spec, m, Ep16FollyF14FastFindRoute);
     } else if (absl::StrContains(mode, "f14_val")) {
       const auto m = BuildAgedRouteMap<FollyF14ValueRouteMap>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16FollyF14ValueFindRoute);
+      TimeRouteLookups(spec, m, Ep16FollyF14ValueFindRoute);
     } else if (absl::StrContains(mode, "boost")) {
       const auto m = BuildAgedRouteMap<BoostFlatRouteMap>(ds);
-      TimeRouteLookups(mode, m, q, n_it, Ep16BoostFlatFindRoute);
+      TimeRouteLookups(spec, m, Ep16BoostFlatFindRoute);
     } else {
       LOG(ERROR) << "Unknown Story 1 mode: " << mode;
       return 1;
@@ -924,12 +1016,13 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
     const LargeValueDataset ds =
         BuildLargeValueDataset(kNumLargeEntriesPostDouble, 1024);
     const std::size_t n_it = iters > 0 ? iters : 30;
+    const LargeIterSpec iter_spec{std::string(mode), n_it};
     if (mode == "s3_iter256_std") {
       const auto m = BuildAgedValueMap<
           std::unordered_map<std::uint64_t, UpstreamEndpointProfile>>(
           ds, MakeEndpointProfile);
       TimeLargeIter(
-          mode, m, n_it,
+          iter_spec, m,
           IterEndpointMap<
               std::unordered_map<std::uint64_t, UpstreamEndpointProfile>>);
     } else if (mode == "s3_iter256_absl") {
@@ -937,7 +1030,7 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
           absl::flat_hash_map<std::uint64_t, UpstreamEndpointProfile>>(
           ds, MakeEndpointProfile);
       TimeLargeIter(
-          mode, m, n_it,
+          iter_spec, m,
           IterEndpointMap<
               absl::flat_hash_map<std::uint64_t, UpstreamEndpointProfile>>);
     } else if (mode == "s3_iter256_f14_fast") {
@@ -945,7 +1038,7 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
           folly::F14FastMap<std::uint64_t, UpstreamEndpointProfile>>(
           ds, MakeEndpointProfile);
       TimeLargeIter(
-          mode, m, n_it,
+          iter_spec, m,
           IterEndpointMap<
               folly::F14FastMap<std::uint64_t, UpstreamEndpointProfile>>);
     } else if (mode == "s3_iter256_boost") {
@@ -953,7 +1046,7 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
           boost::unordered_flat_map<std::uint64_t, UpstreamEndpointProfile>>(
           ds, MakeEndpointProfile);
       TimeLargeIter(
-          mode, m, n_it,
+          iter_spec, m,
           IterEndpointMap<boost::unordered_flat_map<std::uint64_t,
                                                     UpstreamEndpointProfile>>);
     } else {
@@ -966,27 +1059,29 @@ int RunChallengeCli(std::string_view mode, std::size_t iters,
   // Story 4 isolated churn modes for unmultiplexed `perf stat` (without clock
   // calls inside the tight loop).
   if (absl::StartsWith(mode, "s4_churn_")) {
+    static constexpr std::size_t kPerfChurnPostQueries = 100'000;
     const std::size_t ops = iters > 0 ? iters : kNumChurnOps;
     const std::size_t live =
         (count != kNumLargeEntriesPostDouble) ? count : kNumChurnLiveEntries;
-    const ChurnWorkloadDataset ds = BuildChurnDataset(live, ops, 100'000);
+    const ChurnWorkloadDataset ds =
+        BuildChurnDataset(live, ops, kPerfChurnPostQueries);
+    const ChurnEngineRunOptions churn_opts{mode, 1, false};
     if (mode == "s4_churn_std") {
       RunSingleChurnEngine<std::unordered_map<std::uint64_t, CompactFlowStats>>(
-          mode, ds, 1, false);
+          churn_opts, ds);
     } else if (mode == "s4_churn_absl") {
       RunSingleChurnEngine<
-          absl::flat_hash_map<std::uint64_t, CompactFlowStats>>(mode, ds, 1,
-                                                                false);
+          absl::flat_hash_map<std::uint64_t, CompactFlowStats>>(churn_opts, ds);
     } else if (mode == "s4_churn_f14_val") {
       RunSingleChurnEngine<folly::F14ValueMap<std::uint64_t, CompactFlowStats>>(
-          mode, ds, 1, false);
+          churn_opts, ds);
     } else if (mode == "s4_churn_f14_fast") {
       RunSingleChurnEngine<folly::F14FastMap<std::uint64_t, CompactFlowStats>>(
-          mode, ds, 1, false);
+          churn_opts, ds);
     } else if (mode == "s4_churn_boost") {
       RunSingleChurnEngine<
-          boost::unordered_flat_map<std::uint64_t, CompactFlowStats>>(mode, ds,
-                                                                      1, false);
+          boost::unordered_flat_map<std::uint64_t, CompactFlowStats>>(
+          churn_opts, ds);
     } else {
       LOG(ERROR) << "Unknown s4_churn mode: " << mode;
       return 1;

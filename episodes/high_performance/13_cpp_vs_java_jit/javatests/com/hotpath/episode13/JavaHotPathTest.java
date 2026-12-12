@@ -57,8 +57,7 @@ final class JavaHotPathTest {
 
     long freshSum = OrderBookLayouts.scanArrayListOrders(fresh);
     long churnedSum = OrderBookLayouts.scanArrayListOrders(churned);
-    long soaSum =
-        OrderBookLayouts.scanPrimitiveSoA(soa.prices(), soa.qtys(), soa.masks(), soa.size());
+    long soaSum = OrderBookLayouts.scanPrimitiveSoA(soa);
 
     assertTrue(freshSum > 0L);
     assertEquals(freshSum, churnedSum);

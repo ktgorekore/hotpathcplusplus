@@ -165,13 +165,14 @@ public final class OrderBookLayouts {
    * Scans a flat primitive Structure-of-Arrays (SoA) order book and accumulates total active
    * notional exposure using branchless bitmasking.
    *
-   * @param prices Contiguous primitive array of order prices.
-   * @param qtys Contiguous primitive array of order quantities.
-   * @param masks Contiguous primitive array of active masks (`-1L` or `0L`).
-   * @param size Number of elements to scan.
+   * @param book Contiguous primitive Structure-of-Arrays order book.
    * @return Total accumulated notional exposure across all active orders.
    */
-  public static long scanPrimitiveSoA(long[] prices, long[] qtys, long[] masks, int size) {
+  public static long scanPrimitiveSoA(PrimitiveSoABook book) {
+    final long[] prices = book.prices();
+    final long[] qtys = book.qtys();
+    final long[] masks = book.masks();
+    final int size = book.size();
     long totalExposure = 0L;
     for (int i = 0; i < size; i++) {
       totalExposure += (prices[i] * qtys[i]) & masks[i];

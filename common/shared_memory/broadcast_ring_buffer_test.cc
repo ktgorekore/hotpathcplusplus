@@ -79,16 +79,15 @@ TEST_F(BroadcastRingBufferTest, ProduceAndConsumeSingleMessage) {
   std::memcpy(*buffer_or, kMessage.data(), kMessage.size());
   producer->Commit();
 
-  FrameHeader header;
-  auto msg_or = consumer->PollZeroCopy(reader, header);
+  auto msg_or = consumer->PollZeroCopy(reader);
   ASSERT_TRUE(msg_or.ok());
 
-  EXPECT_EQ(header.type, kType);
-  std::string received(reinterpret_cast<const char*>(msg_or->data()),
-                       msg_or->size());
+  EXPECT_EQ(msg_or->metadata.type, kType);
+  std::string received(reinterpret_cast<const char*>(msg_or->payload.data()),
+                       msg_or->payload.size());
   EXPECT_EQ(received, kMessage);
 
-  consumer->Advance(reader, header.TotalFrameSize());
+  consumer->Advance(reader, msg_or->metadata.TotalFrameSize());
 }
 
 TEST_F(BroadcastRingBufferTest, WrapAroundMagicMirror) {
@@ -108,9 +107,9 @@ TEST_F(BroadcastRingBufferTest, WrapAroundMagicMirror) {
     producer->Commit();
   }
 
-  FrameHeader header1;
-  ASSERT_TRUE(consumer->PollZeroCopy(reader, header1).ok());
-  consumer->Advance(reader, header1.TotalFrameSize());
+  auto res1 = consumer->PollZeroCopy(reader);
+  ASSERT_TRUE(res1.ok());
+  consumer->Advance(reader, res1->metadata.TotalFrameSize());
 
   // msg2: wraps around
   std::string msg2(100, 'B');
@@ -121,14 +120,13 @@ TEST_F(BroadcastRingBufferTest, WrapAroundMagicMirror) {
     producer->Commit();
   }
 
-  FrameHeader header2;
-  auto res = consumer->PollZeroCopy(reader, header2);
+  auto res = consumer->PollZeroCopy(reader);
   ASSERT_TRUE(res.ok()) << res.status();
-  EXPECT_EQ(header2.type, 2u);
-  EXPECT_EQ(res->size(), 100u);
-  EXPECT_EQ((*res)[0], 'B');
+  EXPECT_EQ(res->metadata.type, 2u);
+  EXPECT_EQ(res->payload.size(), 100u);
+  EXPECT_EQ(res->payload[0], 'B');
 
-  consumer->Advance(reader, header2.TotalFrameSize());
+  consumer->Advance(reader, res->metadata.TotalFrameSize());
 }
 
 TEST_F(BroadcastRingBufferTest, ProducerBackpressureBlocking) {
@@ -163,10 +161,9 @@ TEST_F(BroadcastRingBufferTest, ProducerBackpressureBlocking) {
   EXPECT_FALSE(reserved.load());  // Should be blocked
 
   // Consumer reads one message
-  FrameHeader header;
-  auto res = consumer->PollZeroCopy(reader, header);
+  auto res = consumer->PollZeroCopy(reader);
   ASSERT_TRUE(res.ok());
-  consumer->Advance(reader, header.TotalFrameSize());
+  consumer->Advance(reader, res->metadata.TotalFrameSize());
 
   // Now producer should unblock
   producer_thread.join();
@@ -201,8 +198,7 @@ TEST_F(BroadcastRingBufferTest, HeartbeatEviction) {
 
   // The consumer tries to read now, it should get a ResourceExhaustedError
   // (evicted)
-  FrameHeader header;
-  auto res = consumer->PollZeroCopy(reader, header);
+  auto res = consumer->PollZeroCopy(reader);
   EXPECT_EQ(res.status().code(), absl::StatusCode::kResourceExhausted);
 }
 
@@ -246,11 +242,10 @@ TEST_F(BroadcastRingBufferTest, DataIntegrityStress) {
     uint32_t last_val = 0;
 
     while (messages_received < kNumMessages) {
-      FrameHeader header;
-      auto res = consumer->PollZeroCopy(reader, header);
+      auto res = consumer->PollZeroCopy(reader);
       if (res.ok()) {
         uint32_t val;
-        std::memcpy(&val, res->data(), sizeof(uint32_t));
+        std::memcpy(&val, res->payload.data(), sizeof(uint32_t));
         // With SPMC backpressure, we should get exactly monotonic values with
         // NO overruns
         if (val != last_val + 1) {
@@ -260,7 +255,7 @@ TEST_F(BroadcastRingBufferTest, DataIntegrityStress) {
         }
         last_val = val;
         messages_received++;
-        consumer->Advance(reader, header.TotalFrameSize());
+        consumer->Advance(reader, res->metadata.TotalFrameSize());
       } else if (absl::IsResourceExhausted(res.status())) {
         ADD_FAILURE()
             << "Consumer should not be evicted in healthy backpressured test!";

@@ -42,73 +42,107 @@ public record TelemetryEvent(
   /** Flag bit indicating high-latency tail anomaly inspected by the Alerting sink. */
   public static final int FLAG_SLOW_SPAN = 1 << 1;
 
+  /** 64-bit Fibonacci mixing constant shared across Java 25 and C++20 checksum verifiers. */
+  public static final long GOLDEN_RATIO_64 = 0x9E3779B97F4A7C15L;
+
+  public static final int TRACE_HI_ROTATE_LEFT = 13;
+  public static final int TRACE_LO_ROTATE_RIGHT = 7;
+  public static final int WORD_32_SHIFT = 32;
+  public static final long UNSIGNED_INT_MASK = 0xFFFF_FFFFL;
+
+  // Named synthetic workload derivation constants (shared across heap, off-heap, and IPC stages)
+  public static final long SYNTHETIC_SERVICE_MASK = 63L;
+  public static final int SYNTHETIC_ENDPOINT_SHIFT = 6;
+  public static final long SYNTHETIC_ENDPOINT_MASK = 255L;
+  public static final int SYNTHETIC_BASE_LATENCY_US = 120;
+  public static final long SYNTHETIC_LATENCY_STRIDE = 37L;
+  public static final long SYNTHETIC_LATENCY_MASK = 4095L;
+  public static final long SYNTHETIC_ERROR_PERIOD_MASK = 127L;
+  public static final int SYNTHETIC_SLOW_SPAN_THRESHOLD_US = 3500;
+  public static final int SYNTHETIC_FIXED_PAYLOAD_BYTES = 64;
+  public static final long SYNTHETIC_PAYLOAD_TAG_XOR = 0x5A5A5A5AL;
+  public static final long SYNTHETIC_TRACE_HI_BASE = 0x1000_0000_0000_0000L;
+  public static final long SYNTHETIC_TRACE_LO_BASE = 0x2000_0000_0000_0000L;
+  public static final long SYNTHETIC_TRACE_LO_MIX = 0xBF58476D1CE4E5B9L;
+  public static final long SYNTHETIC_SPAN_ID_BASE = 0x3000_0000_0000_0000L;
+  public static final long SYNTHETIC_SPAN_ID_STRIDE = 17L;
+
+  public static int syntheticServiceId(long seq) {
+    return (int) (seq & SYNTHETIC_SERVICE_MASK);
+  }
+
+  public static int syntheticEndpointId(long seq) {
+    return (int) ((seq >>> SYNTHETIC_ENDPOINT_SHIFT) & SYNTHETIC_ENDPOINT_MASK);
+  }
+
+  public static int syntheticLatencyUs(long seq) {
+    return SYNTHETIC_BASE_LATENCY_US
+        + (int) ((seq * SYNTHETIC_LATENCY_STRIDE) & SYNTHETIC_LATENCY_MASK);
+  }
+
+  public static int syntheticStatusFlags(long seq, int latencyUs) {
+    if ((seq & SYNTHETIC_ERROR_PERIOD_MASK) == 0L) {
+      return FLAG_ERROR;
+    }
+    return latencyUs > SYNTHETIC_SLOW_SPAN_THRESHOLD_US ? FLAG_SLOW_SPAN : 0;
+  }
+
+  public static long syntheticTraceHi(long seq) {
+    return SYNTHETIC_TRACE_HI_BASE + seq;
+  }
+
+  public static long syntheticTraceLo(long seq) {
+    return SYNTHETIC_TRACE_LO_BASE ^ (seq * SYNTHETIC_TRACE_LO_MIX);
+  }
+
+  public static long syntheticSpanId(long seq) {
+    return SYNTHETIC_SPAN_ID_BASE + (seq * SYNTHETIC_SPAN_ID_STRIDE);
+  }
+
+  public static int syntheticPayloadTag(long seq) {
+    return (int) (seq ^ SYNTHETIC_PAYLOAD_TAG_XOR);
+  }
+
   /**
-   * Computes a deterministic 64-bit integrity checksum for a telemetry record.
+   * Computes a deterministic 64-bit integrity checksum for an immutable {@link TelemetryEvent}.
    *
    * <p>Every consumer sink accumulates this checksum across all received events so we can verify
    * zero lost messages, zero torn reads, and prevent JIT dead-code elimination.
    */
-  public static long checksumOf(
-      long sequence,
-      long timestampNs,
-      long traceIdHi,
-      long traceIdLo,
-      long spanId,
-      int serviceId,
-      int endpointId,
-      int latencyUs,
-      int statusFlags,
-      int payloadBytes,
-      int payloadTag) {
-    long h = sequence * 0x9E3779B97F4A7C15L;
-    h ^= timestampNs;
-    h ^= Long.rotateLeft(traceIdHi, 13);
-    h ^= Long.rotateRight(traceIdLo, 7);
-    h ^= spanId;
-    h ^= ((long) serviceId << 32) | (endpointId & 0xFFFFFFFFL);
-    h ^= ((long) latencyUs << 32) | (statusFlags & 0xFFFFFFFFL);
-    h ^= ((long) payloadBytes << 32) | (payloadTag & 0xFFFFFFFFL);
-    return h;
+  public static long checksumOf(TelemetryEvent event) {
+    return event.checksum();
   }
 
   /** Computes the deterministic checksum for this immutable record. */
   public long checksum() {
-    return checksumOf(
-        sequence,
-        timestampNs,
-        traceIdHi,
-        traceIdLo,
-        spanId,
-        serviceId,
-        endpointId,
-        latencyUs,
-        statusFlags,
-        payloadBytes,
-        payloadTag);
+    long h = sequence * GOLDEN_RATIO_64;
+    h ^= timestampNs;
+    h ^= Long.rotateLeft(traceIdHi, TRACE_HI_ROTATE_LEFT);
+    h ^= Long.rotateRight(traceIdLo, TRACE_LO_ROTATE_RIGHT);
+    h ^= spanId;
+    h ^= ((long) serviceId << WORD_32_SHIFT) | (endpointId & UNSIGNED_INT_MASK);
+    h ^= ((long) latencyUs << WORD_32_SHIFT) | (statusFlags & UNSIGNED_INT_MASK);
+    h ^= ((long) payloadBytes << WORD_32_SHIFT) | (payloadTag & UNSIGNED_INT_MASK);
+    return h;
   }
 
   /** Creates a realistic synthetic observability span for sequence {@code seq}. */
   public static TelemetryEvent synthetic(long seq, long timestampNs) {
-    int serviceId = (int) (seq & 63L);
-    int endpointId = (int) ((seq >>> 6) & 255L);
-    int latencyUs = 120 + (int) ((seq * 37L) & 4095L);
-    int flags = ((seq & 127L) == 0) ? FLAG_ERROR : (latencyUs > 3500 ? FLAG_SLOW_SPAN : 0);
-    int payloadBytes = 64;
-    int payloadTag = (int) (seq ^ 0x5A5A5A5AL);
-    long traceHi = 0x1000_0000_0000_0000L + seq;
-    long traceLo = 0x2000_0000_0000_0000L ^ (seq * 0xBF58476D1CE4E5B9L);
-    long spanId = 0x3000_0000_0000_0000L + (seq * 17L);
+    int svc = syntheticServiceId(seq);
+    int ep = syntheticEndpointId(seq);
+    int lat = syntheticLatencyUs(seq);
+    int flags = syntheticStatusFlags(seq, lat);
     return new TelemetryEvent(
         seq,
         timestampNs,
-        traceHi,
-        traceLo,
-        spanId,
-        serviceId,
-        endpointId,
-        latencyUs,
+        syntheticTraceHi(seq),
+        syntheticTraceLo(seq),
+        syntheticSpanId(seq),
+        svc,
+        ep,
+        lat,
         flags,
-        payloadBytes,
-        payloadTag);
+        SYNTHETIC_FIXED_PAYLOAD_BYTES,
+        syntheticPayloadTag(seq));
   }
 }

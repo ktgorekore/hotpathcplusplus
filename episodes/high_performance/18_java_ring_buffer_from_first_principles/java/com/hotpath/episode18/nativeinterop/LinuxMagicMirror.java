@@ -69,6 +69,15 @@ public final class LinuxMagicMirror implements AutoCloseable {
   private static final int SC_PAGESIZE = 30;
   private static final long MAP_FAILED_ADDR = -1L;
 
+  private static final long DEFAULT_PAGE_SIZE_BYTES = 4096L;
+  private static final long CACHE_LINE_ALIGNMENT_BYTES = 64L;
+  private static final long DOUBLE_MIRROR_MULTIPLIER = 2L;
+  private static final int ANONYMOUS_FD = -1;
+  private static final long ZERO_FILE_OFFSET = 0L;
+  private static final String MEMFD_NAME = "hotpath_ep18_ring";
+  private static final String META_SUFFIX = "_meta";
+  private static final String DATA_SUFFIX = "_data";
+
   private static final Linker LINKER = Linker.nativeLinker();
   private static final SymbolLookup LIBC = LINKER.defaultLookup();
 
@@ -118,6 +127,15 @@ public final class LinuxMagicMirror implements AutoCloseable {
     return LINKER.downcallHandle(addr, desc);
   }
 
+  private record MirrorMapping(
+      Arena arena,
+      ArenaMode arenaMode,
+      MemorySegment headerSegment,
+      MemorySegment mirroredDataSegment,
+      long dataCapacity,
+      String shmBaseName,
+      boolean ownerUnlinksShm) {}
+
   private final Arena arena;
   private final ArenaMode arenaMode;
   private final MemorySegment headerSegment;
@@ -126,30 +144,25 @@ public final class LinuxMagicMirror implements AutoCloseable {
   private final String shmBaseName;
   private final boolean ownerUnlinksShm;
 
-  private LinuxMagicMirror(
-      Arena arena,
-      ArenaMode arenaMode,
-      MemorySegment headerSegment,
-      MemorySegment mirroredDataSegment,
-      long dataCapacity,
-      String shmBaseName,
-      boolean ownerUnlinksShm) {
-    this.arena = arena;
-    this.arenaMode = arenaMode;
-    this.headerSegment = headerSegment;
-    this.mirroredDataSegment = mirroredDataSegment;
-    this.dataCapacity = dataCapacity;
-    this.shmBaseName = shmBaseName;
-    this.ownerUnlinksShm = ownerUnlinksShm;
+  private LinuxMagicMirror(MirrorMapping mapping) {
+    this.arena = mapping.arena();
+    this.arenaMode = mapping.arenaMode();
+    this.headerSegment = mapping.headerSegment();
+    this.mirroredDataSegment = mapping.mirroredDataSegment();
+    this.dataCapacity = mapping.dataCapacity();
+    this.shmBaseName = mapping.shmBaseName();
+    this.ownerUnlinksShm = mapping.ownerUnlinksShm();
   }
 
   /** Queries the host OS virtual memory page size via {@code sysconf(_SC_PAGESIZE)}. */
   public static long osPageSize() {
     try {
       long ps = (long) SYSCONF.invokeExact(SC_PAGESIZE);
-      return (ps >= 4096L && (ps & (ps - 1L)) == 0L) ? ps : 4096L;
+      return (ps >= DEFAULT_PAGE_SIZE_BYTES && (ps & (ps - 1L)) == 0L)
+          ? ps
+          : DEFAULT_PAGE_SIZE_BYTES;
     } catch (Throwable t) {
-      return 4096L;
+      return DEFAULT_PAGE_SIZE_BYTES;
     }
   }
 
@@ -162,10 +175,10 @@ public final class LinuxMagicMirror implements AutoCloseable {
   public static LinuxMagicMirror createAnonymous(long dataCapacity, ArenaMode mode) {
     validateCapacity(dataCapacity);
     Arena arena = createArena(mode);
-    int fd = -1;
+    int fd = ANONYMOUS_FD;
     try {
       try (Arena tmp = Arena.ofConfined()) {
-        MemorySegment name = tmp.allocateFrom("hotpath_ep18_ring");
+        MemorySegment name = tmp.allocateFrom(MEMFD_NAME);
         fd = (int) MEMFD_CREATE.invokeExact(name, MFD_CLOEXEC);
       }
       if (fd < 0) {
@@ -176,11 +189,13 @@ public final class LinuxMagicMirror implements AutoCloseable {
         throw new IllegalStateException("ftruncate failed: rc=" + rc);
       }
       MemorySegment mirrored = mapDoubleMirror(fd, dataCapacity, arena);
-      MemorySegment header = arena.allocate(TelemetryFrameLayout.HEADER_SIZE_BYTES, 64L);
+      MemorySegment header =
+          arena.allocate(TelemetryFrameLayout.HEADER_SIZE_BYTES, CACHE_LINE_ALIGNMENT_BYTES);
       header.fill((byte) 0);
       // Pre-fault physical data pages so demand paging never distorts benchmark timing.
-      mirrored.asSlice(0L, dataCapacity).fill((byte) 0);
-      return new LinuxMagicMirror(arena, mode, header, mirrored, dataCapacity, null, false);
+      mirrored.asSlice(ZERO_FILE_OFFSET, dataCapacity).fill((byte) 0);
+      return new LinuxMagicMirror(
+          new MirrorMapping(arena, mode, header, mirrored, dataCapacity, null, false));
     } catch (Throwable t) {
       if (mode == ArenaMode.SHARED) {
         arena.close();
@@ -202,10 +217,10 @@ public final class LinuxMagicMirror implements AutoCloseable {
       throw new IllegalArgumentException("POSIX shm name must start with '/': " + shmBaseName);
     }
     Arena arena = createArena(mode);
-    String metaName = shmBaseName + "_meta";
-    String dataName = shmBaseName + "_data";
-    int metaFd = -1;
-    int dataFd = -1;
+    String metaName = shmBaseName + META_SUFFIX;
+    String dataName = shmBaseName + DATA_SUFFIX;
+    int metaFd = ANONYMOUS_FD;
+    int dataFd = ANONYMOUS_FD;
     try {
       unlinkQuietly(metaName);
       unlinkQuietly(dataName);
@@ -228,8 +243,9 @@ public final class LinuxMagicMirror implements AutoCloseable {
       MemorySegment header = mapSingleShared(metaFd, TelemetryFrameLayout.HEADER_SIZE_BYTES, arena);
       MemorySegment mirrored = mapDoubleMirror(dataFd, dataCapacity, arena);
       header.fill((byte) 0);
-      mirrored.asSlice(0L, dataCapacity).fill((byte) 0);
-      return new LinuxMagicMirror(arena, mode, header, mirrored, dataCapacity, shmBaseName, true);
+      mirrored.asSlice(ZERO_FILE_OFFSET, dataCapacity).fill((byte) 0);
+      return new LinuxMagicMirror(
+          new MirrorMapping(arena, mode, header, mirrored, dataCapacity, shmBaseName, true));
     } catch (Throwable t) {
       if (mode == ArenaMode.SHARED) {
         arena.close();
@@ -246,10 +262,10 @@ public final class LinuxMagicMirror implements AutoCloseable {
   /** Attaches to an existing POSIX shared-memory Magic-Mirror ring created by Java or C++20. */
   public static LinuxMagicMirror attachSharedIpc(String shmBaseName, ArenaMode mode) {
     Arena arena = createArena(mode);
-    String metaName = shmBaseName + "_meta";
-    String dataName = shmBaseName + "_data";
-    int metaFd = -1;
-    int dataFd = -1;
+    String metaName = shmBaseName + META_SUFFIX;
+    String dataName = shmBaseName + DATA_SUFFIX;
+    int metaFd = ANONYMOUS_FD;
+    int dataFd = ANONYMOUS_FD;
     try {
       try (Arena tmp = Arena.ofConfined()) {
         metaFd = (int) SHM_OPEN.invokeExact(tmp.allocateFrom(metaName), O_RDWR, 0);
@@ -276,7 +292,8 @@ public final class LinuxMagicMirror implements AutoCloseable {
           header.get(TelemetryFrameLayout.LONG_LE, TelemetryFrameLayout.HDR_DATA_CAPACITY);
       validateCapacity(capacity);
       MemorySegment mirrored = mapDoubleMirror(dataFd, capacity, arena);
-      return new LinuxMagicMirror(arena, mode, header, mirrored, capacity, shmBaseName, false);
+      return new LinuxMagicMirror(
+          new MirrorMapping(arena, mode, header, mirrored, capacity, shmBaseName, false));
     } catch (Throwable t) {
       if (mode == ArenaMode.SHARED) {
         arena.close();
@@ -300,7 +317,7 @@ public final class LinuxMagicMirror implements AutoCloseable {
   @SuppressWarnings("restricted")
   private static MemorySegment mapDoubleMirror(int fd, long capacity, Arena arena)
       throws Throwable {
-    long totalVirtualBytes = 2L * capacity;
+    long totalVirtualBytes = DOUBLE_MIRROR_MULTIPLIER * capacity;
     MemorySegment base =
         (MemorySegment)
             MMAP.invokeExact(
@@ -308,8 +325,8 @@ public final class LinuxMagicMirror implements AutoCloseable {
                 totalVirtualBytes,
                 PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0L);
+                ANONYMOUS_FD,
+                ZERO_FILE_OFFSET);
     if (base.address() == MAP_FAILED_ADDR) {
       throw new IllegalStateException("mmap(PROT_NONE, 2*capacity) failed");
     }
@@ -317,7 +334,12 @@ public final class LinuxMagicMirror implements AutoCloseable {
     MemorySegment firstHalf =
         (MemorySegment)
             MMAP.invokeExact(
-                base, capacity, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0L);
+                base,
+                capacity,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_FIXED,
+                fd,
+                ZERO_FILE_OFFSET);
     if (firstHalf.address() == MAP_FAILED_ADDR) {
       int ignored = (int) MUNMAP.invokeExact(base, totalVirtualBytes);
       throw new IllegalStateException("mmap(firstHalf) failed (munmap=" + ignored + ")");
@@ -327,7 +349,12 @@ public final class LinuxMagicMirror implements AutoCloseable {
     MemorySegment secondHalf =
         (MemorySegment)
             MMAP.invokeExact(
-                secondAddr, capacity, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0L);
+                secondAddr,
+                capacity,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_FIXED,
+                fd,
+                ZERO_FILE_OFFSET);
     if (secondHalf.address() == MAP_FAILED_ADDR) {
       int ignored = (int) MUNMAP.invokeExact(base, totalVirtualBytes);
       throw new IllegalStateException("mmap(secondHalf) failed (munmap=" + ignored + ")");
@@ -350,7 +377,13 @@ public final class LinuxMagicMirror implements AutoCloseable {
   private static MemorySegment mapSingleShared(int fd, long bytes, Arena arena) throws Throwable {
     MemorySegment base =
         (MemorySegment)
-            MMAP.invokeExact(MemorySegment.NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0L);
+            MMAP.invokeExact(
+                MemorySegment.NULL,
+                bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                ZERO_FILE_OFFSET);
     if (base.address() == MAP_FAILED_ADDR) {
       throw new IllegalStateException("mmap(header) failed");
     }
@@ -426,8 +459,8 @@ public final class LinuxMagicMirror implements AutoCloseable {
       arena.close();
     }
     if (ownerUnlinksShm && shmBaseName != null) {
-      unlinkQuietly(shmBaseName + "_meta");
-      unlinkQuietly(shmBaseName + "_data");
+      unlinkQuietly(shmBaseName + META_SUFFIX);
+      unlinkQuietly(shmBaseName + DATA_SUFFIX);
     }
   }
 }

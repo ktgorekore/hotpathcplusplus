@@ -33,6 +33,22 @@ import com.hotpath.episode18.model.TelemetrySlot;
  */
 public final class TelemetrySinkState {
 
+  private static final int ALERT_FLAGS_MASK =
+      TelemetryEvent.FLAG_ERROR | TelemetryEvent.FLAG_SLOW_SPAN;
+
+  /**
+   * Reusable zero-allocation flyweight cursor carrying pre-decoded off-heap frame observations into
+   * {@link #acceptOffHeap(OffHeapObservation)} without per-event heap allocation.
+   */
+  public static final class OffHeapObservation {
+    public long frameChecksum;
+    public long timestampNs;
+    public int statusFlags;
+    public int latencyUs;
+    public int payloadBytes;
+    public boolean recordTimestamp;
+  }
+
   public final int sinkId;
   public long eventsConsumed;
   public long checksum;
@@ -41,8 +57,15 @@ public final class TelemetrySinkState {
   public long totalPayloadBytes;
   public long lastTimestampNs;
 
+  private final OffHeapObservation scratchObservation = new OffHeapObservation();
+
   public TelemetrySinkState(int sinkId) {
     this.sinkId = sinkId;
+  }
+
+  /** Returns this consumer thread's reusable zero-allocation observation cursor. */
+  public OffHeapObservation scratchObservation() {
+    return scratchObservation;
   }
 
   /** Processes an immutable record (Stage V0 baseline). */
@@ -50,7 +73,7 @@ public final class TelemetrySinkState {
     eventsConsumed++;
     lastTimestampNs = e.timestampNs();
     checksum ^= e.checksum();
-    if ((e.statusFlags() & (TelemetryEvent.FLAG_ERROR | TelemetryEvent.FLAG_SLOW_SPAN)) != 0) {
+    if ((e.statusFlags() & ALERT_FLAGS_MASK) != 0) {
       alertCount++;
     }
     totalLatencyUs += e.latencyUs();
@@ -62,28 +85,24 @@ public final class TelemetrySinkState {
     eventsConsumed++;
     lastTimestampNs = s.timestampNs;
     checksum ^= s.checksum();
-    if ((s.statusFlags & (TelemetryEvent.FLAG_ERROR | TelemetryEvent.FLAG_SLOW_SPAN)) != 0) {
+    if ((s.statusFlags & ALERT_FLAGS_MASK) != 0) {
       alertCount++;
     }
     totalLatencyUs += s.latencyUs;
     totalPayloadBytes += s.payloadBytes;
   }
 
-  /** Processes pre-extracted fields from an off-heap {@code MemorySegment} (Stages V5–V6). */
-  public void acceptOffHeap(long frameChecksum, int statusFlags, int latencyUs, int payloadBytes) {
+  /** Processes an off-heap frame observation decoded from a {@code MemorySegment} or buffer. */
+  public void acceptOffHeap(OffHeapObservation obs) {
+    if (obs.recordTimestamp) {
+      lastTimestampNs = obs.timestampNs;
+    }
     eventsConsumed++;
-    checksum ^= frameChecksum;
-    if ((statusFlags & (TelemetryEvent.FLAG_ERROR | TelemetryEvent.FLAG_SLOW_SPAN)) != 0) {
+    checksum ^= obs.frameChecksum;
+    if ((obs.statusFlags & ALERT_FLAGS_MASK) != 0) {
       alertCount++;
     }
-    totalLatencyUs += latencyUs;
-    totalPayloadBytes += payloadBytes;
-  }
-
-  /** Overload recording frame timestamp for zero-allocation paced latency histograms. */
-  public void acceptOffHeap(
-      long frameChecksum, long timestampNs, int statusFlags, int latencyUs, int payloadBytes) {
-    lastTimestampNs = timestampNs;
-    acceptOffHeap(frameChecksum, statusFlags, latencyUs, payloadBytes);
+    totalLatencyUs += obs.latencyUs;
+    totalPayloadBytes += obs.payloadBytes;
   }
 }

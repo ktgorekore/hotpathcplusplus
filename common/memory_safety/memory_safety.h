@@ -498,6 +498,20 @@ inline std::int64_t GatherBatchVectorAt(
   return total;
 }
 
+inline constexpr std::uint32_t kProbeCarryMixMask = 0xFFU;
+
+/**
+ * @struct OrderBatchQuery
+ * @brief Cohesive power-of-two slab view and index slice for batch gather and
+ *        dependent probe kernels.
+ */
+struct OrderBatchQuery {
+  const Order* orders = nullptr;
+  const std::uint32_t* indices = nullptr;
+  std::size_t count = 0;
+  std::uint32_t mask = kDefaultBookMask;
+};
+
 /**
  * @brief Regime 1B.5: Branchless power-of-two bitmask spatial safety
  * (`orders[indices[i] & mask]`).
@@ -507,20 +521,15 @@ inline std::int64_t GatherBatchVectorAt(
  * mathematically impossible with **zero conditional branches**, restoring full
  * AVX-512 `vpgatherqq` auto-vectorization!
  *
- * @param orders Pointer to power-of-two `Order` slab.
- * @param indices Pointer to lookup indices.
- * @param count Number of lookups.
- * @param mask Power-of-two bitmask (`capacity - 1`).
+ * @param query Power-of-two `Order` slab pointer, index slice, count, and mask.
  * @return Total notional value across gathered orders.
  */
-inline std::int64_t GatherBatchBitmaskSafe(
-    const Order* orders, const std::uint32_t* indices, std::size_t count,
-    std::uint32_t mask = kDefaultBookMask) noexcept {
+inline std::int64_t GatherBatchBitmaskSafe(OrderBatchQuery query) noexcept {
   std::int64_t total = 0;
-  for (std::size_t i = 0; i < count; ++i) {
-    const std::uint32_t safe_idx = indices[i] & mask;
-    total += orders[safe_idx].price_ticks *
-             static_cast<std::int64_t>(orders[safe_idx].quantity);
+  for (std::size_t i = 0; i < query.count; ++i) {
+    const std::uint32_t safe_idx = query.indices[i] & query.mask;
+    total += query.orders[safe_idx].price_ticks *
+             static_cast<std::int64_t>(query.orders[safe_idx].quantity);
   }
   return total;
 }
@@ -533,24 +542,19 @@ inline std::int64_t GatherBatchBitmaskSafe(
  * Because of the loop-carried data dependency, neither unchecked nor checked
  * variants can auto-vectorize, isolating the pure hardware cost of `cmp + jae`.
  *
- * @param orders Pointer to contiguous `Order` array.
- * @param indices Pointer to base probe indices.
- * @param count Number of dependent probes.
- * @param mask Power-of-two book mask (`capacity - 1`) used by the probe step.
+ * @param query Contiguous `Order` array, base probe indices, count, and mask.
  * @return Accumulated notional chain value.
  */
-inline std::int64_t ProbeDependentUnchecked(
-    const Order* orders, const std::uint32_t* indices, std::size_t count,
-    std::uint32_t mask = kDefaultBookMask) noexcept {
+inline std::int64_t ProbeDependentUnchecked(OrderBatchQuery query) noexcept {
   std::int64_t total = 0;
   std::uint32_t prev_mix = 0U;
-  for (std::size_t i = 0; i < count; ++i) {
-    const std::uint32_t idx = (indices[i] ^ prev_mix) & mask;
-    const Order& o = orders[idx];
+  for (std::size_t i = 0; i < query.count; ++i) {
+    const std::uint32_t idx = (query.indices[i] ^ prev_mix) & query.mask;
+    const Order& o = query.orders[idx];
     const std::int64_t notional =
         o.price_ticks * static_cast<std::int64_t>(o.quantity);
     total += notional;
-    prev_mix = static_cast<std::uint32_t>(notional) & 0xFFU;
+    prev_mix = static_cast<std::uint32_t>(notional) & kProbeCarryMixMask;
   }
   return total;
 }

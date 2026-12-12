@@ -74,7 +74,11 @@ TEST(CompactRingDequeTest, WrapAroundAndGrowthPreserveFifoOrder) {
 }
 
 TEST(Story1RuleTableTest, AllSixUnsubscribeStrategiesMatchExactParity) {
-  const auto wl = BuildRuleTableWorkload(512, 160, 8);
+  const auto wl = BuildRuleTableWorkload(RuleTableWorkloadOptions{
+      .rule_count = 512,
+      .num_unsubscribes = 160,
+      .scan_every = kDefaultRuleScanEvery,
+  });
   PreAgedListUnsubscribeState aged(wl);
 
   std::list<SubscriptionRule> list_linear = aged.prototype_list;
@@ -87,8 +91,9 @@ TEST(Story1RuleTableTest, AllSixUnsubscribeStrategiesMatchExactParity) {
   for (auto it = list_idx.begin(); it != list_idx.end(); ++it) {
     it_map.emplace(it->rule_id, it);
   }
+  IndexedListRuleTable indexed_list{list_idx, it_map};
   const std::uint64_t list_idx_sum =
-      RunRuleTableStdListIndexed(list_idx, it_map, wl);
+      RunRuleTableStdListIndexed(indexed_list, wl);
 
   std::vector<SubscriptionRule> vec_ord = wl.initial_rules;
   const std::uint64_t vec_ord_sum = RunRuleTableVectorOrderedErase(vec_ord, wl);
@@ -102,8 +107,9 @@ TEST(Story1RuleTableTest, AllSixUnsubscribeStrategiesMatchExactParity) {
   for (std::size_t i = 0; i < vec_sparse.size(); ++i) {
     sparse_map.emplace(vec_sparse[i].rule_id, i);
   }
+  IndexedVectorRuleTable sparse_table{vec_sparse, sparse_map};
   const std::uint64_t vec_sparse_sum =
-      RunRuleTableVectorIndexedSwapPop(vec_sparse, sparse_map, wl);
+      RunRuleTableVectorIndexedSwapPop(sparse_table, wl);
 
   std::vector<SubscriptionRule> vec_tomb = wl.initial_rules;
   vec_tomb.reserve(wl.initial_rules.size() + 256U);
@@ -112,8 +118,9 @@ TEST(Story1RuleTableTest, AllSixUnsubscribeStrategiesMatchExactParity) {
   for (std::size_t i = 0; i < vec_tomb.size(); ++i) {
     pos_map.emplace(vec_tomb[i].rule_id, i);
   }
+  IndexedVectorRuleTable tomb_table{vec_tomb, pos_map};
   const std::uint64_t vec_tomb_sum =
-      RunRuleTableVectorTombstoneCompact(vec_tomb, pos_map, wl);
+      RunRuleTableVectorTombstoneCompact(tomb_table, wl);
 
   EXPECT_GT(list_lin_sum, 0U);
   EXPECT_EQ(list_idx_sum, list_lin_sum);

@@ -36,14 +36,18 @@ public final class JavaForensicChallenge {
 
   private JavaForensicChallenge() {}
 
-  private static void printRow(
-      String label, double elapsedNs, int iters, int count, long checksum) {
-    double usPerPass = (elapsedNs / (double) iters) / 1000.0;
-    double nsPerOrder = elapsedNs / ((double) iters * count);
+  private static final double NS_PER_US = 1000.0;
+
+  private record BenchRowSummary(
+      String label, double elapsedNs, int iters, int count, long checksum) {}
+
+  private static void printRow(BenchRowSummary row) {
+    double usPerPass = (row.elapsedNs() / (double) row.iters()) / NS_PER_US;
+    double nsPerOrder = row.elapsedNs() / ((double) row.iters() * row.count());
     tableLogger.info(
         String.format(
             "  %-46s | %8.2f us/pass | %6.3f ns/order | sum=%d",
-            label, usPerPass, nsPerOrder, checksum));
+            row.label(), usPerPass, nsPerOrder, row.checksum()));
   }
 
   /**
@@ -89,11 +93,12 @@ public final class JavaForensicChallenge {
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive long[] Scan (C2 Range Check Hoisted)",
-          (double) (t1 - t0),
-          iters,
-          count,
-          acc1);
+          new BenchRowSummary(
+              "1. Primitive long[] Scan (C2 Range Check Hoisted)",
+              (double) (t1 - t0),
+              iters,
+              count,
+              acc1));
 
       for (int w = 0; w < 200; w++) {
         blackhole ^= JavaMemorySafetyEngine.scanSequentialObjectArray(spatial.orderObjs);
@@ -106,7 +111,12 @@ public final class JavaForensicChallenge {
       long t3 = System.nanoTime();
       blackhole ^= acc2;
       printRow(
-          "2. OrderObj[] Reference Scan (Pointer Chasing)", (double) (t3 - t2), iters, count, acc2);
+          new BenchRowSummary(
+              "2. OrderObj[] Reference Scan (Pointer Chasing)",
+              (double) (t3 - t2),
+              iters,
+              count,
+              acc2));
     }
 
     if ("all".equals(mode) || "spatial_rand".equals(mode)) {
@@ -132,34 +142,34 @@ public final class JavaForensicChallenge {
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive long[idx] Gather (Mandatory Check)",
-          (double) (t1 - t0),
-          iters,
-          count,
-          acc1);
+          new BenchRowSummary(
+              "1. Primitive long[idx] Gather (Mandatory Check)",
+              (double) (t1 - t0),
+              iters,
+              count,
+              acc1));
 
       for (int w = 0; w < 200; w++) {
         blackhole ^=
             JavaMemorySafetyEngine.gatherBatchPrimitiveBitmask(
-                spatial.prices,
-                spatial.quantities,
-                spatial.randomIdx,
-                JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+                spatial, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
       }
       long acc2 = 0L;
       long t2 = System.nanoTime();
       for (int r = 0; r < iters; r++) {
         acc2 +=
             JavaMemorySafetyEngine.gatherBatchPrimitiveBitmask(
-                spatial.prices,
-                spatial.quantities,
-                spatial.randomIdx,
-                JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+                spatial, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
       }
       long t3 = System.nanoTime();
       blackhole ^= acc2;
       printRow(
-          "2. Primitive long[idx & 0xFFFF] (Bitmask Safe)", (double) (t3 - t2), iters, count, acc2);
+          new BenchRowSummary(
+              "2. Primitive long[idx & 0xFFFF] (Bitmask Safe)",
+              (double) (t3 - t2),
+              iters,
+              count,
+              acc2));
 
       for (int w = 0; w < 200; w++) {
         blackhole ^=
@@ -173,7 +183,12 @@ public final class JavaForensicChallenge {
       long t5 = System.nanoTime();
       blackhole ^= acc3;
       printRow(
-          "3. OrderObj[idx] Gather (Bounds + Ptr Chase)", (double) (t5 - t4), iters, count, acc3);
+          new BenchRowSummary(
+              "3. OrderObj[idx] Gather (Bounds + Ptr Chase)",
+              (double) (t5 - t4),
+              iters,
+              count,
+              acc3));
     }
 
     if ("all".equals(mode) || "spatial_dep".equals(mode)) {
@@ -185,25 +200,24 @@ public final class JavaForensicChallenge {
       for (int w = 0; w < 200; w++) {
         blackhole ^=
             JavaMemorySafetyEngine.probeDependentPrimitive(
-                spatial.prices,
-                spatial.quantities,
-                spatial.randomIdx,
-                JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+                spatial, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
       }
       long acc1 = 0L;
       long t0 = System.nanoTime();
       for (int r = 0; r < iters; r++) {
         acc1 +=
             JavaMemorySafetyEngine.probeDependentPrimitive(
-                spatial.prices,
-                spatial.quantities,
-                spatial.randomIdx,
-                JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
+                spatial, JavaMemorySafetyEngine.DEFAULT_BOOK_MASK);
       }
       long t1 = System.nanoTime();
       blackhole ^= acc1;
       printRow(
-          "1. Primitive Dependent Probe (C2 Bounds Check)", (double) (t1 - t0), iters, count, acc1);
+          new BenchRowSummary(
+              "1. Primitive Dependent Probe (C2 Bounds Check)",
+              (double) (t1 - t0),
+              iters,
+              count,
+              acc1));
     }
 
     if ("all".equals(mode) || "temporal".equals(mode)) {
@@ -231,16 +245,15 @@ public final class JavaForensicChallenge {
       long t1 = System.nanoTime();
       blackhole ^= accSlab;
       printRow(
-          "1. Zero-GC Primitive Generational Slab (Safe)",
-          (double) (t1 - t0),
-          iters,
-          count,
-          accSlab);
+          new BenchRowSummary(
+              "1. Zero-GC Primitive Generational Slab (Safe)",
+              (double) (t1 - t0),
+              iters,
+              count,
+              accSlab));
 
       for (int w = 0; w < 200; w++) {
-        blackhole ^=
-            JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(
-                temporal.originalHeapRefs, temporal.liveHeapBook, temporal.lookupOrder, w);
+        blackhole ^= JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(temporal, w);
       }
       long gcCountBefore =
           gcBeans.stream().mapToLong(GarbageCollectorMXBean::getCollectionCount).sum();
@@ -249,9 +262,7 @@ public final class JavaForensicChallenge {
       long accHeap = 0L;
       long t2 = System.nanoTime();
       for (int r = 0; r < iters; r++) {
-        accHeap +=
-            JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(
-                temporal.originalHeapRefs, temporal.liveHeapBook, temporal.lookupOrder, r);
+        accHeap += JavaMemorySafetyEngine.runTemporalManagedHeapLookupWithChurn(temporal, r);
       }
       long t3 = System.nanoTime();
       long gcCountAfter =
@@ -260,11 +271,12 @@ public final class JavaForensicChallenge {
           gcBeans.stream().mapToLong(GarbageCollectorMXBean::getCollectionTime).sum();
       blackhole ^= accHeap;
       printRow(
-          "2. Managed Heap OrderObj[] + Allocation Churn",
-          (double) (t3 - t2),
-          iters,
-          count,
-          accHeap);
+          new BenchRowSummary(
+              "2. Managed Heap OrderObj[] + Allocation Churn",
+              (double) (t3 - t2),
+              iters,
+              count,
+              accHeap));
       tableLogger.info(
           String.format(
               "     -> GC Collections Delta: %d | GC Time Delta: %d ms | Zero UAF / ABA=0",

@@ -215,10 +215,14 @@ BENCHMARK(BM_Battle1B_BatchGather_VectorAt_Exception);
 void BM_Battle1B_BatchGather_BitmaskSafe_AVX512(benchmark::State& state) {
   PinThreadToCore(0);
   const auto& ds = GetSpatialDataset();
+  const OrderBatchQuery query{
+      .orders = ds.orders.data(),
+      .indices = ds.random_idx.data(),
+      .count = ds.random_idx.size(),
+  };
   for (auto _ : state) {
     ClobberMemory();
-    std::int64_t sum = GatherBatchBitmaskSafe(
-        ds.orders.data(), ds.random_idx.data(), ds.random_idx.size());
+    std::int64_t sum = GatherBatchBitmaskSafe(query);
     benchmark::DoNotOptimize(sum);
   }
   state.SetItemsProcessed(state.iterations() *
@@ -237,10 +241,14 @@ BENCHMARK(BM_Battle1B_BatchGather_BitmaskSafe_AVX512);
 void BM_Battle1C_DependentProbe_Unchecked(benchmark::State& state) {
   PinThreadToCore(0);
   const auto& ds = GetSpatialDataset();
+  const OrderBatchQuery query{
+      .orders = ds.orders.data(),
+      .indices = ds.random_idx.data(),
+      .count = ds.random_idx.size(),
+  };
   for (auto _ : state) {
     ClobberMemory();
-    std::int64_t sum = ProbeDependentUnchecked(
-        ds.orders.data(), ds.random_idx.data(), ds.random_idx.size());
+    std::int64_t sum = ProbeDependentUnchecked(query);
     benchmark::DoNotOptimize(sum);
   }
   state.SetItemsProcessed(state.iterations() *

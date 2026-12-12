@@ -82,37 +82,50 @@ struct ProbeResult {
   return bit;
 }
 
+inline constexpr std::uint64_t kFxHashMultiplier = 0x517cc1b727220a95ULL;
+inline constexpr int kSipRot1 = 13;
+inline constexpr int kSipRot2 = 16;
+inline constexpr int kSipRot3 = 21;
+inline constexpr int kSipRot4 = 17;
+inline constexpr int kSipHalfWordRot = 32;
+
 /**
  * @brief Computes a 1-cycle multiplicative FxHash digest for a 64-bit key.
  * @param key 64-bit integer key.
  * @return Mixed 64-bit FxHash value.
  */
 [[nodiscard]] std::uint64_t HashFxU64(std::uint64_t key) noexcept {
-  return key * 0x517cc1b727220a95ULL;
+  return key * kFxHashMultiplier;
 }
 
 /**
+ * @struct SipState
+ * @brief Internal 256-bit (4 x 64-bit word) SipHash state vector.
+ */
+struct SipState {
+  std::uint64_t v0 = 0;
+  std::uint64_t v1 = 0;
+  std::uint64_t v2 = 0;
+  std::uint64_t v3 = 0;
+};
+
+/**
  * @brief Executes one SipHash-1-3 Add-Rotate-XOR (ARX) compression round.
- * @param v0 Internal SipHash state word 0.
- * @param v1 Internal SipHash state word 1.
- * @param v2 Internal SipHash state word 2.
- * @param v3 Internal SipHash state word 3.
+ * @param state Four-word internal SipHash state passed by value in registers.
  * @return XOR fold of the four mixed state words.
  */
-[[nodiscard]] std::uint64_t SipRoundMix(std::uint64_t v0, std::uint64_t v1,
-                                        std::uint64_t v2,
-                                        std::uint64_t v3) noexcept {
-  v0 += v1;
-  v1 = std::rotl(v1, 13) ^ v0;
-  v0 = std::rotl(v0, 32);
-  v2 += v3;
-  v3 = std::rotl(v3, 16) ^ v2;
-  v0 += v3;
-  v3 = std::rotl(v3, 21) ^ v0;
-  v2 += v1;
-  v1 = std::rotl(v1, 17) ^ v2;
-  v2 = std::rotl(v2, 32);
-  return v0 ^ v1 ^ v2 ^ v3;
+[[nodiscard]] std::uint64_t SipRoundMix(SipState state) noexcept {
+  state.v0 += state.v1;
+  state.v1 = std::rotl(state.v1, kSipRot1) ^ state.v0;
+  state.v0 = std::rotl(state.v0, kSipHalfWordRot);
+  state.v2 += state.v3;
+  state.v3 = std::rotl(state.v3, kSipRot2) ^ state.v2;
+  state.v0 += state.v3;
+  state.v3 = std::rotl(state.v3, kSipRot3) ^ state.v0;
+  state.v2 += state.v1;
+  state.v1 = std::rotl(state.v1, kSipRot4) ^ state.v2;
+  state.v2 = std::rotl(state.v2, kSipHalfWordRot);
+  return state.v0 ^ state.v1 ^ state.v2 ^ state.v3;
 }
 
 }  // namespace hotpath::godbolt_ep15

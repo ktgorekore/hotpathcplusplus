@@ -49,8 +49,8 @@ void BM_SingleConfigLookup_StdMap_4K(benchmark::State& state) {
   const auto queries = GenerateWindowQueries(keys, kQueryPool, 0x9001ULL);
   std::map<uint64_t, ScheduledEvent> m;
   PopulateAgedTree(
-      &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &m, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   size_t qi = 0;
   uint64_t sink = 0;
@@ -100,8 +100,8 @@ void BM_SingleConfigLookup_AbseilBtree_4K(benchmark::State& state) {
   const auto queries = GenerateWindowQueries(keys, kQueryPool, 0x9001ULL);
   absl::btree_map<uint64_t, ScheduledEvent> m;
   PopulateAgedTree(
-      &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &m, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   size_t qi = 0;
   uint64_t sink = 0;
@@ -126,8 +126,8 @@ void BM_WindowQuery2048_StdMap_524K(benchmark::State& state) {
   const auto queries = GenerateWindowQueries(keys, kQueryPool, 0x5CA2ULL);
   std::map<uint64_t, ScheduledEvent> m;
   PopulateAgedTree(
-      &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &m, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   size_t qi = 0;
   uint64_t sink = 0;
@@ -185,8 +185,8 @@ void BM_WindowQuery2048_AbseilBtree_524K(benchmark::State& state) {
   const auto queries = GenerateWindowQueries(keys, kQueryPool, 0x5CA2ULL);
   absl::btree_map<uint64_t, ScheduledEvent> m;
   PopulateAgedTree(
-      &m, keys, [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); },
-      /*age_heap=*/true);
+      &m, TreePopulationOptions{keys, /*age_heap=*/true},
+      [](uint64_t k, size_t i) { return MakeScheduledEvent(k, i); });
 
   size_t qi = 0;
   uint64_t sink = 0;

@@ -59,23 +59,47 @@ struct TwoLayerMlp {
   }
 
   /**
+   * @struct TrainingSample
+   * @brief Cohesive input and ground-truth target view for one training step.
+   */
+  struct TrainingSample {
+    const std::vector<float>& input;
+    const std::vector<float>& target;
+  };
+
+  /**
+   * @struct ActivationWorkspace
+   * @brief Pre-allocated forward and backward activation/gradient scratch
+   *        buffers eliminating heap allocation inside training loops.
+   */
+  struct ActivationWorkspace {
+    std::vector<float> hidden;
+    std::vector<float> pred;
+    std::vector<float> delta_out;
+    std::vector<float> delta_hid;
+
+    ActivationWorkspace(int hidden_units, int output_units)
+        : hidden(hidden_units),
+          pred(output_units),
+          delta_out(output_units),
+          delta_hid(hidden_units) {}
+  };
+
+  /**
    * @brief Computes a single forward pass and returns the MSE loss.
-   * @param x Input vector of size in_dim.
-   * @param target Ground-truth vector of size out_dim.
-   * @param hidden_out Pre-allocated buffer of size hidden_dim for ReLU outputs.
-   * @param pred_out Pre-allocated buffer of size out_dim for predictions.
+   * @param sample Cohesive input and target vectors.
+   * @param ws Pre-allocated activation workspace receiving hidden & pred.
    * @return Scalar mean squared error loss.
    */
-  float Forward(const std::vector<float>& x, const std::vector<float>& target,
-                std::vector<float>& hidden_out,
-                std::vector<float>& pred_out) const {
+  float Forward(const TrainingSample& sample, ActivationWorkspace& ws) const {
+    static constexpr float kHalfMseScale = 0.5f;
     for (int h = 0; h < hidden_dim; ++h) {
       float sum = 0.0f;
       const int row_offset = h * in_dim;
       for (int i = 0; i < in_dim; ++i) {
-        sum += w1[row_offset + i] * x[i];
+        sum += w1[row_offset + i] * sample.input[i];
       }
-      hidden_out[h] = sum > 0.0f ? sum : 0.0f;
+      ws.hidden[h] = sum > 0.0f ? sum : 0.0f;
     }
 
     float loss = 0.0f;
@@ -83,54 +107,46 @@ struct TwoLayerMlp {
       float sum = 0.0f;
       const int row_offset = o * hidden_dim;
       for (int h = 0; h < hidden_dim; ++h) {
-        sum += w2[row_offset + h] * hidden_out[h];
+        sum += w2[row_offset + h] * ws.hidden[h];
       }
-      pred_out[o] = sum;
-      const float diff = sum - target[o];
-      loss += 0.5f * diff * diff;
+      ws.pred[o] = sum;
+      const float diff = sum - sample.target[o];
+      loss += kHalfMseScale * diff * diff;
     }
     return loss / static_cast<float>(out_dim);
   }
 
   /**
    * @brief Executes O(W) Reverse-Mode Autodiff (Backpropagation) in one sweep.
-   * @param x Input vector of size in_dim.
-   * @param target Ground-truth vector of size out_dim.
-   * @param hidden_buf Cached forward hidden activations (receipts).
-   * @param pred_buf Forward predictions.
-   * @param delta_out_buf Scratch buffer of size out_dim.
-   * @param delta_hid_buf Scratch buffer of size hidden_dim.
+   * @param sample Cohesive input and target vectors.
+   * @param ws Pre-allocated forward/backward activation workspace.
    */
-  void BackwardReverseMode(const std::vector<float>& x,
-                           const std::vector<float>& target,
-                           std::vector<float>& hidden_buf,
-                           std::vector<float>& pred_buf,
-                           std::vector<float>& delta_out_buf,
-                           std::vector<float>& delta_hid_buf) {
-    Forward(x, target, hidden_buf, pred_buf);
+  void BackwardReverseMode(const TrainingSample& sample,
+                           ActivationWorkspace& ws) {
+    Forward(sample, ws);
     const float inv_out = 1.0f / static_cast<float>(out_dim);
 
     for (int o = 0; o < out_dim; ++o) {
-      delta_out_buf[o] = (pred_buf[o] - target[o]) * inv_out;
+      ws.delta_out[o] = (ws.pred[o] - sample.target[o]) * inv_out;
       const int row_offset = o * hidden_dim;
       for (int h = 0; h < hidden_dim; ++h) {
-        grad_w2[row_offset + h] = delta_out_buf[o] * hidden_buf[h];
+        grad_w2[row_offset + h] = ws.delta_out[o] * ws.hidden[h];
       }
     }
 
     for (int h = 0; h < hidden_dim; ++h) {
-      if (hidden_buf[h] <= 0.0f) {
-        delta_hid_buf[h] = 0.0f;
+      if (ws.hidden[h] <= 0.0f) {
+        ws.delta_hid[h] = 0.0f;
         continue;
       }
       float upstream = 0.0f;
       for (int o = 0; o < out_dim; ++o) {
-        upstream += w2[o * hidden_dim + h] * delta_out_buf[o];
+        upstream += w2[o * hidden_dim + h] * ws.delta_out[o];
       }
-      delta_hid_buf[h] = upstream;
+      ws.delta_hid[h] = upstream;
       const int row_offset = h * in_dim;
       for (int i = 0; i < in_dim; ++i) {
-        grad_w1[row_offset + i] = upstream * x[i];
+        grad_w1[row_offset + i] = upstream * sample.input[i];
       }
     }
   }
@@ -141,17 +157,19 @@ struct TwoLayerMlp {
  * @param state Google Benchmark state tracking loop execution.
  */
 static void BM_Backprop_ReverseMode_OW(benchmark::State& state) {
-  TwoLayerMlp net(64, 64, 16);
-  std::vector<float> x(64, 0.25f);
-  std::vector<float> target(16, 1.0f);
-  std::vector<float> hidden_buf(64);
-  std::vector<float> pred_buf(16);
-  std::vector<float> delta_out(16);
-  std::vector<float> delta_hid(64);
+  static constexpr int kInputDim = 64;
+  static constexpr int kHiddenDim = 64;
+  static constexpr int kOutputDim = 16;
+  static constexpr float kSampleInputVal = 0.25f;
+  static constexpr float kSampleTargetVal = 1.0f;
+  TwoLayerMlp net(kInputDim, kHiddenDim, kOutputDim);
+  const std::vector<float> x(kInputDim, kSampleInputVal);
+  const std::vector<float> target(kOutputDim, kSampleTargetVal);
+  const TwoLayerMlp::TrainingSample sample{x, target};
+  TwoLayerMlp::ActivationWorkspace ws(kHiddenDim, kOutputDim);
 
   for (auto _ : state) {
-    net.BackwardReverseMode(x, target, hidden_buf, pred_buf, delta_out,
-                            delta_hid);
+    net.BackwardReverseMode(sample, ws);
     benchmark::DoNotOptimize(net.grad_w1.data());
     benchmark::DoNotOptimize(net.grad_w2.data());
   }
@@ -163,26 +181,31 @@ BENCHMARK(BM_Backprop_ReverseMode_OW);
  * @param state Google Benchmark state tracking loop execution.
  */
 static void BM_FiniteDifferences_BruteForce_OW2(benchmark::State& state) {
-  TwoLayerMlp net(64, 64, 16);
-  std::vector<float> x(64, 0.25f);
-  std::vector<float> target(16, 1.0f);
-  std::vector<float> hidden_buf(64);
-  std::vector<float> pred_buf(16);
+  static constexpr int kInputDim = 64;
+  static constexpr int kHiddenDim = 64;
+  static constexpr int kOutputDim = 16;
+  static constexpr float kSampleInputVal = 0.25f;
+  static constexpr float kSampleTargetVal = 1.0f;
+  TwoLayerMlp net(kInputDim, kHiddenDim, kOutputDim);
+  const std::vector<float> x(kInputDim, kSampleInputVal);
+  const std::vector<float> target(kOutputDim, kSampleTargetVal);
+  const TwoLayerMlp::TrainingSample sample{x, target};
+  TwoLayerMlp::ActivationWorkspace ws(kHiddenDim, kOutputDim);
   constexpr float kEps = 1e-4f;
 
   for (auto _ : state) {
-    const float base_loss = net.Forward(x, target, hidden_buf, pred_buf);
+    const float base_loss = net.Forward(sample, ws);
     for (size_t idx = 0; idx < net.w1.size(); ++idx) {
       const float orig = net.w1[idx];
       net.w1[idx] = orig + kEps;
-      const float nudged = net.Forward(x, target, hidden_buf, pred_buf);
+      const float nudged = net.Forward(sample, ws);
       net.grad_w1[idx] = (nudged - base_loss) / kEps;
       net.w1[idx] = orig;
     }
     for (size_t idx = 0; idx < net.w2.size(); ++idx) {
       const float orig = net.w2[idx];
       net.w2[idx] = orig + kEps;
-      const float nudged = net.Forward(x, target, hidden_buf, pred_buf);
+      const float nudged = net.Forward(sample, ws);
       net.grad_w2[idx] = (nudged - base_loss) / kEps;
       net.w2[idx] = orig;
     }

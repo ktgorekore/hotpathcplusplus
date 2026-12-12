@@ -14,8 +14,20 @@
 
 package com.hotpath.episode18.ref;
 
+import static com.hotpath.episode18.model.TelemetryFrameLayout.FIXED_SLOT_BYTES;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_ENDPOINT_ID;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_LATENCY_US;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_PAYLOAD_BYTES;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_PAYLOAD_TAG;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SEQ;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SERVICE_ID;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_SPAN_ID;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_STATUS_FLAGS;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TRACE_HI;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TRACE_LO;
+import static com.hotpath.episode18.model.TelemetryFrameLayout.OFF_TS;
+
 import com.hotpath.episode18.model.TelemetryEvent;
-import com.hotpath.episode18.model.TelemetryFrameLayout;
 import com.hotpath.episode18.model.TelemetrySlot;
 import com.hotpath.episode18.ring.TelemetrySinkState;
 import com.lmax.disruptor.BatchEventProcessor;
@@ -28,6 +40,7 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import org.agrona.DirectBuffer;
 import org.agrona.MutableDirectBuffer;
 import org.agrona.concurrent.UnsafeBuffer;
 import org.agrona.concurrent.ringbuffer.ManyToOneRingBuffer;
@@ -45,8 +58,17 @@ import org.jctools.queues.SpscArrayQueue;
  */
 public final class IndustrialLibraryBenchmarks {
 
+  private static final int AGRONA_TELEMETRY_MSG_TYPE_ID = 1;
+  private static final int AGRONA_READ_BATCH_LIMIT = 256;
+  private static final int JCTOOLS_SPSC_DRAIN_LIMIT = 256;
+  private static final int JCTOOLS_MPMC_DRAIN_LIMIT = 64;
+  private static final double NANOS_PER_MILLISECOND = 1_000_000.0;
+  private static final double NANOS_PER_SECOND = 1_000_000_000.0;
+  private static final double EVENTS_PER_MILLION = 1_000_000.0;
+
   private IndustrialLibraryBenchmarks() {}
 
+  /** Summary metrics returned by each industrial reference benchmark run. */
   public record BenchResult(
       String label,
       long totalEvents,
@@ -55,12 +77,71 @@ public final class IndustrialLibraryBenchmarks {
       long checksum,
       boolean checksumMatched) {}
 
+  /** Parameters for benchmarking LMAX Disruptor {@code 1P -> C} broadcast fan-out. */
+  public record DisruptorBenchConfig(
+      int capacity, int numConsumers, long totalEvents, int batchSize) {}
+
+  /** Parameters for benchmarking JCTools {@code P -> C} competing-consumer MPMC queue. */
+  public record MpmcBenchConfig(
+      int capacity, int numProducers, int numConsumers, long eventsPerProducer) {}
+
+  private static void writeAgronaFixedSlot(
+      MutableDirectBuffer ringBuf, int claimIdx, TelemetrySlot slot) {
+    ringBuf.putLong(claimIdx + (int) OFF_SEQ, slot.sequence);
+    ringBuf.putLong(claimIdx + (int) OFF_TS, slot.timestampNs);
+    ringBuf.putLong(claimIdx + (int) OFF_TRACE_HI, slot.traceIdHi);
+    ringBuf.putLong(claimIdx + (int) OFF_TRACE_LO, slot.traceIdLo);
+    ringBuf.putLong(claimIdx + (int) OFF_SPAN_ID, slot.spanId);
+    ringBuf.putInt(claimIdx + (int) OFF_SERVICE_ID, slot.serviceId);
+    ringBuf.putInt(claimIdx + (int) OFF_ENDPOINT_ID, slot.endpointId);
+    ringBuf.putInt(claimIdx + (int) OFF_LATENCY_US, slot.latencyUs);
+    ringBuf.putInt(claimIdx + (int) OFF_STATUS_FLAGS, slot.statusFlags);
+    ringBuf.putInt(claimIdx + (int) OFF_PAYLOAD_BYTES, slot.payloadBytes);
+    ringBuf.putInt(claimIdx + (int) OFF_PAYLOAD_TAG, slot.payloadTag);
+  }
+
+  private static void observeAgronaFixedSlot(DirectBuffer buf, int index, TelemetrySinkState sink) {
+    long seq = buf.getLong(index + (int) OFF_SEQ);
+    long ts = buf.getLong(index + (int) OFF_TS);
+    long th = buf.getLong(index + (int) OFF_TRACE_HI);
+    long tl = buf.getLong(index + (int) OFF_TRACE_LO);
+    long span = buf.getLong(index + (int) OFF_SPAN_ID);
+    int svc = buf.getInt(index + (int) OFF_SERVICE_ID);
+    int ep = buf.getInt(index + (int) OFF_ENDPOINT_ID);
+    int lat = buf.getInt(index + (int) OFF_LATENCY_US);
+    int flags = buf.getInt(index + (int) OFF_STATUS_FLAGS);
+    int pbytes = buf.getInt(index + (int) OFF_PAYLOAD_BYTES);
+    int ptag = buf.getInt(index + (int) OFF_PAYLOAD_TAG);
+
+    long h = seq * TelemetryEvent.GOLDEN_RATIO_64;
+    h ^= ts;
+    h ^= Long.rotateLeft(th, TelemetryEvent.TRACE_HI_ROTATE_LEFT);
+    h ^= Long.rotateRight(tl, TelemetryEvent.TRACE_LO_ROTATE_RIGHT);
+    h ^= span;
+    h ^= ((long) svc << TelemetryEvent.WORD_32_SHIFT) | (ep & TelemetryEvent.UNSIGNED_INT_MASK);
+    h ^= ((long) lat << TelemetryEvent.WORD_32_SHIFT) | (flags & TelemetryEvent.UNSIGNED_INT_MASK);
+    h ^=
+        ((long) pbytes << TelemetryEvent.WORD_32_SHIFT) | (ptag & TelemetryEvent.UNSIGNED_INT_MASK);
+
+    TelemetrySinkState.OffHeapObservation obs = sink.scratchObservation();
+    obs.frameChecksum = h;
+    obs.statusFlags = flags;
+    obs.latencyUs = lat;
+    obs.payloadBytes = pbytes;
+    obs.recordTimestamp = false;
+    sink.acceptOffHeap(obs);
+  }
+
   /**
    * Benchmarks LMAX Disruptor 4.0.0 ({@code 1P -> C} broadcast fan-out) with {@code
    * BusySpinWaitStrategy} and pre-allocated {@link TelemetrySlot} entries.
    */
-  public static BenchResult runDisruptor1P3C(
-      int capacity, int numConsumers, long totalEvents, int batchSize) throws Exception {
+  public static BenchResult runDisruptor1P3C(DisruptorBenchConfig config) throws Exception {
+    int capacity = config.capacity();
+    int numConsumers = config.numConsumers();
+    long totalEvents = config.totalEvents();
+    int batchSize = config.batchSize();
+
     RingBuffer<TelemetrySlot> rb =
         RingBuffer.createSingleProducer(TelemetrySlot::new, capacity, new BusySpinWaitStrategy());
     SequenceBarrier barrier = rb.newBarrier();
@@ -122,8 +203,8 @@ public final class IndustrialLibraryBenchmarks {
         ok = false;
       }
     }
-    double ms = (t1 - t0) / 1_000_000.0;
-    double mops = (totalEvents / 1_000_000.0) / ((t1 - t0) / 1_000_000_000.0);
+    double ms = (t1 - t0) / NANOS_PER_MILLISECOND;
+    double mops = (totalEvents / EVENTS_PER_MILLION) / ((t1 - t0) / NANOS_PER_SECOND);
     return new BenchResult(
         "LMAX Disruptor 4.0 (1P->" + numConsumers + "C, batch=" + batchSize + ")",
         totalEvents,
@@ -154,24 +235,9 @@ public final class IndustrialLibraryBenchmarks {
                   while (sink.eventsConsumed < totalEvents) {
                     int read =
                         rb.read(
-                            (msgTypeId, buf, index, length) -> {
-                              long seq = buf.getLong(index);
-                              long ts = buf.getLong(index + 8);
-                              long th = buf.getLong(index + 16);
-                              long tl = buf.getLong(index + 24);
-                              long span = buf.getLong(index + 32);
-                              int svc = buf.getInt(index + 40);
-                              int ep = buf.getInt(index + 44);
-                              int lat = buf.getInt(index + 48);
-                              int flags = buf.getInt(index + 52);
-                              int pbytes = buf.getInt(index + 56);
-                              int ptag = buf.getInt(index + 60);
-                              long csum =
-                                  TelemetryEvent.checksumOf(
-                                      seq, ts, th, tl, span, svc, ep, lat, flags, pbytes, ptag);
-                              sink.acceptOffHeap(csum, flags, lat, pbytes);
-                            },
-                            256);
+                            (msgTypeId, buf, index, length) ->
+                                observeAgronaFixedSlot(buf, index, sink),
+                            AGRONA_READ_BATCH_LIMIT);
                     if (read == 0) {
                       Thread.onSpinWait();
                     }
@@ -180,47 +246,26 @@ public final class IndustrialLibraryBenchmarks {
                 });
 
     final MutableDirectBuffer ringBuf = rb.buffer();
+    final TelemetrySlot scratchSlot = new TelemetrySlot();
+    final int fixedBytes = (int) FIXED_SLOT_BYTES;
     long expectedChecksum = 0L;
     long t0 = System.nanoTime();
     for (long seq = 0; seq < totalEvents; seq++) {
-      int svc = (int) (seq & 63L);
-      int ep = (int) ((seq >>> 6) & 255L);
-      int lat = 120 + (int) ((seq * 37L) & 4095L);
-      int flags =
-          ((seq & 127L) == 0)
-              ? TelemetryEvent.FLAG_ERROR
-              : (lat > 3500 ? TelemetryEvent.FLAG_SLOW_SPAN : 0);
-      long th = 0x1000_0000_0000_0000L + seq;
-      long tl = 0x2000_0000_0000_0000L ^ (seq * 0xBF58476D1CE4E5B9L);
-      long span = 0x3000_0000_0000_0000L + (seq * 17L);
-      int ptag = (int) (seq ^ 0x5A5A5A5AL);
-
+      scratchSlot.populateSynthetic(seq, t0);
       int claimIdx;
-      while ((claimIdx = rb.tryClaim(1, (int) TelemetryFrameLayout.FIXED_SLOT_BYTES)) <= 0) {
+      while ((claimIdx = rb.tryClaim(AGRONA_TELEMETRY_MSG_TYPE_ID, fixedBytes)) <= 0) {
         Thread.onSpinWait();
       }
-      ringBuf.putLong(claimIdx, seq);
-      ringBuf.putLong(claimIdx + 8, t0);
-      ringBuf.putLong(claimIdx + 16, th);
-      ringBuf.putLong(claimIdx + 24, tl);
-      ringBuf.putLong(claimIdx + 32, span);
-      ringBuf.putInt(claimIdx + 40, svc);
-      ringBuf.putInt(claimIdx + 44, ep);
-      ringBuf.putInt(claimIdx + 48, lat);
-      ringBuf.putInt(claimIdx + 52, flags);
-      ringBuf.putInt(claimIdx + 56, 64);
-      ringBuf.putInt(claimIdx + 60, ptag);
+      writeAgronaFixedSlot(ringBuf, claimIdx, scratchSlot);
       rb.commit(claimIdx);
-
-      expectedChecksum ^=
-          TelemetryEvent.checksumOf(seq, t0, th, tl, span, svc, ep, lat, flags, 64, ptag);
+      expectedChecksum ^= scratchSlot.checksum();
     }
     done.await();
     long t1 = System.nanoTime();
     consumer.join();
 
-    double ms = (t1 - t0) / 1_000_000.0;
-    double mops = (totalEvents / 1_000_000.0) / ((t1 - t0) / 1_000_000_000.0);
+    double ms = (t1 - t0) / NANOS_PER_MILLISECOND;
+    double mops = (totalEvents / EVENTS_PER_MILLION) / ((t1 - t0) / NANOS_PER_SECOND);
     return new BenchResult(
         "Agrona 2.7 OneToOneRingBuffer (1P->1C, 64B tryClaim)",
         totalEvents,
@@ -254,24 +299,9 @@ public final class IndustrialLibraryBenchmarks {
                   while (sink.eventsConsumed < totalEvents) {
                     int read =
                         rb.read(
-                            (msgTypeId, buf, index, length) -> {
-                              long seq = buf.getLong(index);
-                              long ts = buf.getLong(index + 8);
-                              long th = buf.getLong(index + 16);
-                              long tl = buf.getLong(index + 24);
-                              long span = buf.getLong(index + 32);
-                              int svc = buf.getInt(index + 40);
-                              int ep = buf.getInt(index + 44);
-                              int lat = buf.getInt(index + 48);
-                              int flags = buf.getInt(index + 52);
-                              int pbytes = buf.getInt(index + 56);
-                              int ptag = buf.getInt(index + 60);
-                              long csum =
-                                  TelemetryEvent.checksumOf(
-                                      seq, ts, th, tl, span, svc, ep, lat, flags, pbytes, ptag);
-                              sink.acceptOffHeap(csum, flags, lat, pbytes);
-                            },
-                            256);
+                            (msgTypeId, buf, index, length) ->
+                                observeAgronaFixedSlot(buf, index, sink),
+                            AGRONA_READ_BATCH_LIMIT);
                     if (read == 0) {
                       Thread.onSpinWait();
                     }
@@ -281,6 +311,7 @@ public final class IndustrialLibraryBenchmarks {
 
     long[] producerChecksums = new long[numProducers];
     Thread[] producers = new Thread[numProducers];
+    final int fixedBytes = (int) FIXED_SLOT_BYTES;
     long tsBase = System.nanoTime();
     for (int p = 0; p < numProducers; p++) {
       final int pid = p;
@@ -289,6 +320,7 @@ public final class IndustrialLibraryBenchmarks {
               .name("agrona-p" + pid)
               .start(
                   () -> {
+                    TelemetrySlot scratchSlot = new TelemetrySlot();
                     long csum = 0L;
                     long baseSeq = pid * eventsPerProducer;
                     try {
@@ -299,38 +331,15 @@ public final class IndustrialLibraryBenchmarks {
                     }
                     for (long i = 0; i < eventsPerProducer; i++) {
                       long seq = baseSeq + i;
-                      int svc = (int) (seq & 63L);
-                      int ep = (int) ((seq >>> 6) & 255L);
-                      int lat = 120 + (int) ((seq * 37L) & 4095L);
-                      int flags =
-                          ((seq & 127L) == 0)
-                              ? TelemetryEvent.FLAG_ERROR
-                              : (lat > 3500 ? TelemetryEvent.FLAG_SLOW_SPAN : 0);
-                      long th = 0x1000_0000_0000_0000L + seq;
-                      long tl = 0x2000_0000_0000_0000L ^ (seq * 0xBF58476D1CE4E5B9L);
-                      long span = 0x3000_0000_0000_0000L + (seq * 17L);
-                      int ptag = (int) (seq ^ 0x5A5A5A5AL);
-
+                      scratchSlot.populateSynthetic(seq, tsBase);
                       int claimIdx;
-                      while ((claimIdx = rb.tryClaim(1, 64)) <= 0) {
+                      while ((claimIdx = rb.tryClaim(AGRONA_TELEMETRY_MSG_TYPE_ID, fixedBytes))
+                          <= 0) {
                         Thread.onSpinWait();
                       }
-                      ringBuf.putLong(claimIdx, seq);
-                      ringBuf.putLong(claimIdx + 8, tsBase);
-                      ringBuf.putLong(claimIdx + 16, th);
-                      ringBuf.putLong(claimIdx + 24, tl);
-                      ringBuf.putLong(claimIdx + 32, span);
-                      ringBuf.putInt(claimIdx + 40, svc);
-                      ringBuf.putInt(claimIdx + 44, ep);
-                      ringBuf.putInt(claimIdx + 48, lat);
-                      ringBuf.putInt(claimIdx + 52, flags);
-                      ringBuf.putInt(claimIdx + 56, 64);
-                      ringBuf.putInt(claimIdx + 60, ptag);
+                      writeAgronaFixedSlot(ringBuf, claimIdx, scratchSlot);
                       rb.commit(claimIdx);
-
-                      csum ^=
-                          TelemetryEvent.checksumOf(
-                              seq, tsBase, th, tl, span, svc, ep, lat, flags, 64, ptag);
+                      csum ^= scratchSlot.checksum();
                     }
                     producerChecksums[pid] = csum;
                   });
@@ -349,8 +358,8 @@ public final class IndustrialLibraryBenchmarks {
     for (long c : producerChecksums) {
       expected ^= c;
     }
-    double ms = (t1 - t0) / 1_000_000.0;
-    double mops = (totalEvents / 1_000_000.0) / ((t1 - t0) / 1_000_000_000.0);
+    double ms = (t1 - t0) / NANOS_PER_MILLISECOND;
+    double mops = (totalEvents / EVENTS_PER_MILLION) / ((t1 - t0) / NANOS_PER_SECOND);
     return new BenchResult(
         "Agrona 2.7 ManyToOneRingBuffer (" + numProducers + "P->1C, 64B tryClaim)",
         totalEvents,
@@ -372,7 +381,7 @@ public final class IndustrialLibraryBenchmarks {
             .start(
                 () -> {
                   while (sink.eventsConsumed < totalEvents) {
-                    int drained = queue.drain(sink::accept, 256);
+                    int drained = queue.drain(sink::accept, JCTOOLS_SPSC_DRAIN_LIMIT);
                     if (drained == 0) {
                       Thread.onSpinWait();
                     }
@@ -393,8 +402,8 @@ public final class IndustrialLibraryBenchmarks {
     long t1 = System.nanoTime();
     consumer.join();
 
-    double ms = (t1 - t0) / 1_000_000.0;
-    double mops = (totalEvents / 1_000_000.0) / ((t1 - t0) / 1_000_000_000.0);
+    double ms = (t1 - t0) / NANOS_PER_MILLISECOND;
+    double mops = (totalEvents / EVENTS_PER_MILLION) / ((t1 - t0) / NANOS_PER_SECOND);
     return new BenchResult(
         "JCTools 4.0 SpscArrayQueue (1P->1C, record TelemetryEvent)",
         totalEvents,
@@ -408,9 +417,13 @@ public final class IndustrialLibraryBenchmarks {
    * Benchmarks JCTools 4.0.7 {@link MpmcArrayQueue} ({@code P -> C} competing work-queue) directly
    * alongside our Stage V7b {@code V7VyukovMpmcWorkQueue}.
    */
-  public static BenchResult runJctoolsMpmc(
-      int capacity, int numProducers, int numConsumers, long eventsPerProducer) throws Exception {
+  public static BenchResult runJctoolsMpmc(MpmcBenchConfig config) throws Exception {
+    int capacity = config.capacity();
+    int numProducers = config.numProducers();
+    int numConsumers = config.numConsumers();
+    long eventsPerProducer = config.eventsPerProducer();
     final long totalEvents = numProducers * eventsPerProducer;
+
     MpmcArrayQueue<TelemetryEvent> queue = new MpmcArrayQueue<>(capacity);
     final AtomicLong consumedTotal = new AtomicLong(0L);
     final AtomicBoolean producersDone = new AtomicBoolean(false);
@@ -427,7 +440,7 @@ public final class IndustrialLibraryBenchmarks {
               .start(
                   () -> {
                     while (true) {
-                      int drained = queue.drain(sinks[cid]::accept, 64);
+                      int drained = queue.drain(sinks[cid]::accept, JCTOOLS_MPMC_DRAIN_LIMIT);
                       if (drained > 0) {
                         if (consumedTotal.addAndGet(drained) >= totalEvents) {
                           return;
@@ -491,8 +504,8 @@ public final class IndustrialLibraryBenchmarks {
       actual ^= s.checksum;
       count += s.eventsConsumed;
     }
-    double ms = (t1 - t0) / 1_000_000.0;
-    double mops = (totalEvents / 1_000_000.0) / ((t1 - t0) / 1_000_000_000.0);
+    double ms = (t1 - t0) / NANOS_PER_MILLISECOND;
+    double mops = (totalEvents / EVENTS_PER_MILLION) / ((t1 - t0) / NANOS_PER_SECOND);
     return new BenchResult(
         "JCTools 4.0 MpmcArrayQueue (" + numProducers + "P->" + numConsumers + "C)",
         totalEvents,

@@ -48,8 +48,12 @@ BroadcastRingBuffer::Create(const std::string& name, size_t capacity_bytes,
     return data_or.status();
   }
 
-  auto* ptr = new BroadcastRingBuffer(std::move(*meta_or), std::move(*data_or),
-                                      /*is_producer=*/true, evict_timeout_ns);
+  auto* ptr = new BroadcastRingBuffer(InitSpec{
+      .metadata_map = std::move(*meta_or),
+      .data_map = std::move(*data_or),
+      .is_producer = true,
+      .evict_timeout_ns = evict_timeout_ns,
+  });
 
   // Initialize Header
   new (ptr->header_) BroadcastHeader();
@@ -70,11 +74,16 @@ BroadcastRingBuffer::Create(const std::string& name, size_t capacity_bytes,
 
 absl::StatusOr<std::unique_ptr<BroadcastRingBuffer>>
 BroadcastRingBuffer::Attach(const std::string& name, bool writable) {
+  static constexpr size_t kMaxRingCapacityBytes = 1024ULL * 1024ULL * 1024ULL;
   // Attach Metadata
   // Metadata MUST always be writable for SPMC so consumers can register and
   // update their cursors.
-  auto meta_or = MemoryMap::Open(absl::StrCat(name, "_meta"), kHeaderSize,
-                                 /*read_only=*/false);
+  auto meta_or = MemoryMap::Open(MemoryMap::OpenOptions{
+      .name = absl::StrCat(name, "_meta"),
+      .size = kHeaderSize,
+      .readonly = false,
+      .use_magic_mirror = false,
+  });
   if (!meta_or.ok()) return meta_or.status();
 
   auto* temp_header = static_cast<BroadcastHeader*>(meta_or->addr());
@@ -82,19 +91,26 @@ BroadcastRingBuffer::Attach(const std::string& name, bool writable) {
 
   // Sanity check to prevent allocating ridiculous amounts of RAM if the header
   // is corrupted
-  if (capacity > 1024ULL * 1024ULL * 1024ULL) {  // Max 1GB ring buffer
+  if (capacity > kMaxRingCapacityBytes) {
     return absl::DataLossError(absl::StrCat(
         "Corrupted ring buffer capacity in ", name, ": ", capacity, " bytes"));
   }
 
   // Attach Data with Magic Mirror
-  auto data_or = MemoryMap::Open(absl::StrCat(name, "_data"), capacity,
-                                 !writable, /*use_magic_mirror=*/true);
+  auto data_or = MemoryMap::Open(MemoryMap::OpenOptions{
+      .name = absl::StrCat(name, "_data"),
+      .size = capacity,
+      .readonly = !writable,
+      .use_magic_mirror = true,
+  });
   if (!data_or.ok()) return data_or.status();
 
-  return std::unique_ptr<BroadcastRingBuffer>(
-      new BroadcastRingBuffer(std::move(*meta_or), std::move(*data_or),
-                              writable, /*evict_timeout_ns=*/0));
+  return std::unique_ptr<BroadcastRingBuffer>(new BroadcastRingBuffer(InitSpec{
+      .metadata_map = std::move(*meta_or),
+      .data_map = std::move(*data_or),
+      .is_producer = writable,
+      .evict_timeout_ns = 0,
+  }));
 }
 
 absl::Status BroadcastRingBuffer::Unlink(const std::string& name) {
@@ -104,13 +120,11 @@ absl::Status BroadcastRingBuffer::Unlink(const std::string& name) {
   return s2;
 }
 
-BroadcastRingBuffer::BroadcastRingBuffer(MemoryMap metadata_map,
-                                         MemoryMap data_map, bool is_producer,
-                                         int64_t evict_timeout_ns)
-    : metadata_map_(std::move(metadata_map)),
-      data_map_(std::move(data_map)),
-      is_producer_(is_producer),
-      evict_timeout_ns_(evict_timeout_ns),
+BroadcastRingBuffer::BroadcastRingBuffer(InitSpec spec)
+    : metadata_map_(std::move(spec.metadata_map)),
+      data_map_(std::move(spec.data_map)),
+      is_producer_(spec.is_producer),
+      evict_timeout_ns_(spec.evict_timeout_ns),
       cached_min_cursor_(0) {
   header_ = static_cast<BroadcastHeader*>(metadata_map_.addr());
   data_buffer_ = static_cast<uint8_t*>(data_map_.addr());
@@ -242,8 +256,8 @@ void BroadcastRingBuffer::UnregisterReader(BroadcastReader& reader) {
   }
 }
 
-absl::StatusOr<absl::Span<const uint8_t>> BroadcastRingBuffer::PollZeroCopy(
-    BroadcastReader& reader, FrameHeader& header_out) {
+absl::StatusOr<ZeroCopyFrameView> BroadcastRingBuffer::PollZeroCopy(
+    BroadcastReader& reader) {
   uint64_t current = reader.cursor();
   uint64_t commit = header_->commit_cursor.load(std::memory_order_acquire);
 
@@ -266,18 +280,24 @@ absl::StatusOr<absl::Span<const uint8_t>> BroadcastRingBuffer::PollZeroCopy(
     return absl::DataLossError("Corrupt frame length detected");
   }
 
-  header_out.type = frame->type;
-  header_out.timestamp = frame->timestamp;
-  header_out.length = frame->length;
-
   // Return Zero-Copy view. Magic mirror makes the contiguous layout safe!
-  return absl::MakeSpan(data_buffer_ + offset + kFrameHeaderSize,
-                        frame->length);
+  return ZeroCopyFrameView{
+      .metadata =
+          FrameMetadata{
+              .length = frame->length,
+              .type = frame->type,
+              .timestamp = frame->timestamp,
+          },
+      .payload = absl::MakeSpan(data_buffer_ + offset + kFrameHeaderSize,
+                                frame->length),
+  };
 }
 
-absl::Status BroadcastRingBuffer::PollCopy(BroadcastReader& reader,
-                                           FrameHeader& header_out,
-                                           SafeMessage& msg_out) {
+absl::StatusOr<FrameMetadata> BroadcastRingBuffer::PollCopy(
+    BroadcastReader& reader, SafeMessage* msg_out) {
+  if (msg_out == nullptr) {
+    return absl::InvalidArgumentError("msg_out must not be null");
+  }
   uint64_t current = reader.cursor();
   uint64_t commit = header_->commit_cursor.load(std::memory_order_acquire);
 
@@ -288,6 +308,7 @@ absl::Status BroadcastRingBuffer::PollCopy(BroadcastReader& reader,
       reinterpret_cast<const FrameHeader*>(data_buffer_ + offset);
   int retry_count = 0;
   constexpr int kMaxRetries = 1000;
+  FrameMetadata metadata{};
 
   while (true) {
     uint64_t prod = header_->producer_cursor.load(std::memory_order_acquire);
@@ -297,13 +318,9 @@ absl::Status BroadcastRingBuffer::PollCopy(BroadcastReader& reader,
 
     uint32_t version_before = frame->version.load(std::memory_order_acquire);
     if ((version_before & 1) != 0) {
-      // Producer is actively writing this frame.
-      // We shouldn't normally see this if current < commit, unless the producer
-      // just lapped us and is rewriting the very slot we are trying to read.
       _mm_pause();
       retry_count++;
       if (retry_count > kMaxRetries) {
-        // If we spin too long, check if we got lapped.
         continue;
       }
       continue;
@@ -314,35 +331,36 @@ absl::Status BroadcastRingBuffer::PollCopy(BroadcastReader& reader,
       return absl::DataLossError("Corrupt frame length detected");
     }
 
-    header_out.type = frame->type;
-    header_out.timestamp = frame->timestamp;
-    header_out.length = length;
-    msg_out.type = frame->type;
-    msg_out.timestamp = frame->timestamp;
+    metadata.type = frame->type;
+    metadata.timestamp = frame->timestamp;
+    metadata.length = length;
+    msg_out->type = frame->type;
+    msg_out->timestamp = frame->timestamp;
 
     // Safely copy the payload memory
     const uint8_t* payload_src = data_buffer_ + offset + kFrameHeaderSize;
-    msg_out.payload.assign(payload_src, payload_src + length);
+    msg_out->payload.assign(payload_src, payload_src + length);
 
     // Memory fence to ensure reads complete before checking version
     std::atomic_thread_fence(std::memory_order_acquire);
 
     uint32_t version_after = frame->version.load(std::memory_order_acquire);
     if (version_before == version_after) {
-      // Data was successfully copied without being concurrently modified
       break;
     }
 
-    // Data changed during copy. Loop will re-evaluate eviction check.
     retry_count++;
   }
 
-  return absl::OkStatus();
+  return metadata;
 }
 
 absl::StatusOr<size_t> BroadcastRingBuffer::PollCopyBatch(
     BroadcastReader& reader, size_t max_messages,
-    std::vector<SafeMessage>& messages_out) {
+    std::vector<SafeMessage>* messages_out) {
+  if (messages_out == nullptr) {
+    return absl::InvalidArgumentError("messages_out must not be null");
+  }
   uint64_t current = reader.cursor();
   uint64_t commit = header_->commit_cursor.load(std::memory_order_acquire);
 
@@ -365,9 +383,6 @@ absl::StatusOr<size_t> BroadcastRingBuffer::PollCopyBatch(
     while (!success) {
       uint64_t prod = header_->producer_cursor.load(std::memory_order_acquire);
       if (prod - current > capacity_) {
-        // If we're midway through a batch and get evicted, returning what we
-        // have is safer. We'll let the next call fail with ResourceExhausted if
-        // we return early here.
         if (messages_read > 0) goto batch_done;
         return absl::ResourceExhaustedError("Consumer was evicted and lapped");
       }
@@ -377,7 +392,7 @@ absl::StatusOr<size_t> BroadcastRingBuffer::PollCopyBatch(
         _mm_pause();
         retry_count++;
         if (retry_count > kMaxRetries) {
-          break;  // break retry loop, will exit batch loop below
+          break;
         }
         continue;
       }
@@ -388,10 +403,10 @@ absl::StatusOr<size_t> BroadcastRingBuffer::PollCopyBatch(
         return absl::DataLossError("Corrupt frame length detected");
       }
 
-      if (messages_out.size() <= messages_read) {
-        messages_out.emplace_back();
+      if (messages_out->size() <= messages_read) {
+        messages_out->emplace_back();
       }
-      auto& msg = messages_out[messages_read];
+      auto& msg = (*messages_out)[messages_read];
 
       msg.type = frame->type;
       msg.timestamp = frame->timestamp;

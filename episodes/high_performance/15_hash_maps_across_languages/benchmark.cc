@@ -369,19 +369,17 @@ BENCHMARK(BM_Battle2_Insert2M_AbslFlatHashMap_Reserved)
  * @param state Google Benchmark runner state.
  */
 void BM_Battle3_HashDos40K_StdUnorderedMap(benchmark::State& state) {
-  std::uint64_t prime = 0;
-  const std::vector<std::uint64_t> dos_keys =
-      BuildLibstdcxxHashDosKeys(kNumHashDosKeys, prime);
+  const HashDosKeySet dos = BuildLibstdcxxHashDosKeys(kNumHashDosKeys);
   for (auto _ : state) {
     std::unordered_map<std::uint64_t, std::uint64_t> m;
-    m.reserve(dos_keys.size());
-    for (std::size_t i = 0; i < dos_keys.size(); ++i) {
-      m.emplace(dos_keys[i], i);
+    m.reserve(dos.keys.size());
+    for (std::size_t i = 0; i < dos.keys.size(); ++i) {
+      m.emplace(dos.keys[i], i);
     }
     benchmark::DoNotOptimize(m.size());
   }
   state.SetItemsProcessed(state.iterations() *
-                          static_cast<std::int64_t>(dos_keys.size()));
+                          static_cast<std::int64_t>(dos.keys.size()));
 }
 BENCHMARK(BM_Battle3_HashDos40K_StdUnorderedMap)->Unit(benchmark::kMillisecond);
 
@@ -391,19 +389,17 @@ BENCHMARK(BM_Battle3_HashDos40K_StdUnorderedMap)->Unit(benchmark::kMillisecond);
  * @param state Google Benchmark runner state.
  */
 void BM_Battle3_HashDos40K_AbslFlatHashMap(benchmark::State& state) {
-  std::uint64_t prime = 0;
-  const std::vector<std::uint64_t> dos_keys =
-      BuildLibstdcxxHashDosKeys(kNumHashDosKeys, prime);
+  const HashDosKeySet dos = BuildLibstdcxxHashDosKeys(kNumHashDosKeys);
   for (auto _ : state) {
     absl::flat_hash_map<std::uint64_t, std::uint64_t> m;
-    m.reserve(dos_keys.size());
-    for (std::size_t i = 0; i < dos_keys.size(); ++i) {
-      m.emplace(dos_keys[i], i);
+    m.reserve(dos.keys.size());
+    for (std::size_t i = 0; i < dos.keys.size(); ++i) {
+      m.emplace(dos.keys[i], i);
     }
     benchmark::DoNotOptimize(m.size());
   }
   state.SetItemsProcessed(state.iterations() *
-                          static_cast<std::int64_t>(dos_keys.size()));
+                          static_cast<std::int64_t>(dos.keys.size()));
 }
 BENCHMARK(BM_Battle3_HashDos40K_AbslFlatHashMap)->Unit(benchmark::kMillisecond);
 

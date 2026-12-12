@@ -41,24 +41,18 @@ public final class TelemetrySlot {
 
   /** Populates this pre-allocated slot in place with deterministic synthetic telemetry fields. */
   public void populateSynthetic(long seq, long tsNs) {
-    int svc = (int) (seq & 63L);
-    int ep = (int) ((seq >>> 6) & 255L);
-    int lat = 120 + (int) ((seq * 37L) & 4095L);
-    int flags =
-        ((seq & 127L) == 0)
-            ? TelemetryEvent.FLAG_ERROR
-            : (lat > 3500 ? TelemetryEvent.FLAG_SLOW_SPAN : 0);
+    int lat = TelemetryEvent.syntheticLatencyUs(seq);
     this.sequence = seq;
     this.timestampNs = tsNs;
-    this.traceIdHi = 0x1000_0000_0000_0000L + seq;
-    this.traceIdLo = 0x2000_0000_0000_0000L ^ (seq * 0xBF58476D1CE4E5B9L);
-    this.spanId = 0x3000_0000_0000_0000L + (seq * 17L);
-    this.serviceId = svc;
-    this.endpointId = ep;
+    this.traceIdHi = TelemetryEvent.syntheticTraceHi(seq);
+    this.traceIdLo = TelemetryEvent.syntheticTraceLo(seq);
+    this.spanId = TelemetryEvent.syntheticSpanId(seq);
+    this.serviceId = TelemetryEvent.syntheticServiceId(seq);
+    this.endpointId = TelemetryEvent.syntheticEndpointId(seq);
     this.latencyUs = lat;
-    this.statusFlags = flags;
-    this.payloadBytes = 64;
-    this.payloadTag = (int) (seq ^ 0x5A5A5A5AL);
+    this.statusFlags = TelemetryEvent.syntheticStatusFlags(seq, lat);
+    this.payloadBytes = TelemetryEvent.SYNTHETIC_FIXED_PAYLOAD_BYTES;
+    this.payloadTag = TelemetryEvent.syntheticPayloadTag(seq);
   }
 
   /** Copies fields from an immutable {@link TelemetryEvent} into this pre-allocated slot. */
@@ -78,17 +72,20 @@ public final class TelemetrySlot {
 
   /** Computes the deterministic 64-bit checksum matching {@link TelemetryEvent#checksum()}. */
   public long checksum() {
-    return TelemetryEvent.checksumOf(
-        sequence,
-        timestampNs,
-        traceIdHi,
-        traceIdLo,
-        spanId,
-        serviceId,
-        endpointId,
-        latencyUs,
-        statusFlags,
-        payloadBytes,
-        payloadTag);
+    long h = sequence * TelemetryEvent.GOLDEN_RATIO_64;
+    h ^= timestampNs;
+    h ^= Long.rotateLeft(traceIdHi, TelemetryEvent.TRACE_HI_ROTATE_LEFT);
+    h ^= Long.rotateRight(traceIdLo, TelemetryEvent.TRACE_LO_ROTATE_RIGHT);
+    h ^= spanId;
+    h ^=
+        ((long) serviceId << TelemetryEvent.WORD_32_SHIFT)
+            | (endpointId & TelemetryEvent.UNSIGNED_INT_MASK);
+    h ^=
+        ((long) latencyUs << TelemetryEvent.WORD_32_SHIFT)
+            | (statusFlags & TelemetryEvent.UNSIGNED_INT_MASK);
+    h ^=
+        ((long) payloadBytes << TelemetryEvent.WORD_32_SHIFT)
+            | (payloadTag & TelemetryEvent.UNSIGNED_INT_MASK);
+    return h;
   }
 }

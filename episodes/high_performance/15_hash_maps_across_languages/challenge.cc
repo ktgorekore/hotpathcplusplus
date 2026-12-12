@@ -38,31 +38,49 @@ inline void DoNotOptimize(T& val) {
   asm volatile("" : "+r,m"(val) : : "memory");
 }
 
-void PrintLookupRow(const std::string& label, double total_ms,
-                    std::size_t total_ops, std::uint64_t checksum) {
+struct LookupRowSummary {
+  std::string label;
+  double total_ms = 0.0;
+  std::size_t total_ops = 0;
+  std::uint64_t checksum = 0;
+};
+
+struct SweepRowSummary {
+  std::string label;
+  double total_ms = 0.0;
+  std::size_t sweeps = 0;
+  std::size_t live_entries = 0;
+  std::uint64_t checksum = 0;
+};
+
+void PrintLookupRow(const LookupRowSummary& row) {
+  static constexpr double kNsPerMs = 1'000'000.0;
+  static constexpr double kMillionOpsPerMsScale = 1'000.0;
   const double ns_per_op =
-      (total_ms * 1'000'000.0) / static_cast<double>(total_ops);
-  const double mops = static_cast<double>(total_ops) / (total_ms * 1'000.0);
-  std::cout << std::left << std::setw(42) << label << " | " << std::right
+      (row.total_ms * kNsPerMs) / static_cast<double>(row.total_ops);
+  const double mops = static_cast<double>(row.total_ops) /
+                      (row.total_ms * kMillionOpsPerMsScale);
+  std::cout << std::left << std::setw(42) << row.label << " | " << std::right
             << std::setw(8) << std::fixed << std::setprecision(2) << ns_per_op
             << " ns/op | " << std::setw(7) << std::setprecision(2) << mops
-            << " M ops/s | checksum=0x" << std::hex << checksum << std::dec
+            << " M ops/s | checksum=0x" << std::hex << row.checksum << std::dec
             << "\n";
 }
 
-void PrintSweepRow(const std::string& label, double total_ms,
-                   std::size_t sweeps, std::size_t live_entries,
-                   std::uint64_t checksum) {
-  const double ms_per_sweep = total_ms / static_cast<double>(sweeps);
-  const std::size_t total_live = sweeps * live_entries;
+void PrintSweepRow(const SweepRowSummary& row) {
+  static constexpr double kNsPerMs = 1'000'000.0;
+  static constexpr double kMillionOpsPerMsScale = 1'000.0;
+  const double ms_per_sweep = row.total_ms / static_cast<double>(row.sweeps);
+  const std::size_t total_live = row.sweeps * row.live_entries;
   const double ns_per_live =
-      (total_ms * 1'000'000.0) / static_cast<double>(total_live);
-  const double mops = static_cast<double>(total_live) / (total_ms * 1'000.0);
-  std::cout << std::left << std::setw(42) << label << " | " << std::right
+      (row.total_ms * kNsPerMs) / static_cast<double>(total_live);
+  const double mops =
+      static_cast<double>(total_live) / (row.total_ms * kMillionOpsPerMsScale);
+  std::cout << std::left << std::setw(42) << row.label << " | " << std::right
             << std::setw(6) << std::fixed << std::setprecision(2)
             << ms_per_sweep << " ms/swp | " << std::setw(6) << ns_per_live
             << " ns/live | " << std::setw(7) << mops << " M/s | checksum=0x"
-            << std::hex << checksum << std::dec << "\n";
+            << std::hex << row.checksum << std::dec << "\n";
 }
 
 void RunL1Std(std::size_t iters) {
@@ -80,8 +98,12 @@ void RunL1Std(std::size_t iters) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow("C++20 std::unordered_map (L1 1K 80/20)", ms, iters * q_len,
-                 sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = "C++20 std::unordered_map (L1 1K 80/20)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
 void RunL1Absl(std::size_t iters) {
@@ -99,8 +121,12 @@ void RunL1Absl(std::size_t iters) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow("C++20 absl::flat_hash_map (L1 1K 80/20)", ms, iters * q_len,
-                 sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = "C++20 absl::flat_hash_map (L1 1K 80/20)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
 void RunAgedStd(std::size_t iters, bool miss_only) {
@@ -118,9 +144,13 @@ void RunAgedStd(std::size_t iters, bool miss_only) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow(miss_only ? "C++20 std::unordered_map (Aged 2M Miss)"
-                           : "C++20 std::unordered_map (Aged 2M 80/20)",
-                 ms, iters * q_len, sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = miss_only ? "C++20 std::unordered_map (Aged 2M Miss)"
+                         : "C++20 std::unordered_map (Aged 2M 80/20)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
 void RunAgedAbsl(std::size_t iters, bool miss_only) {
@@ -138,9 +168,13 @@ void RunAgedAbsl(std::size_t iters, bool miss_only) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow(miss_only ? "C++20 absl::flat_hash_map (Aged 2M Miss)"
-                           : "C++20 absl::flat_hash_map (Aged 2M 80/20)",
-                 ms, iters * q_len, sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = miss_only ? "C++20 absl::flat_hash_map (Aged 2M Miss)"
+                         : "C++20 absl::flat_hash_map (Aged 2M 80/20)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
 void RunAgedSessionStd(std::size_t iters) {
@@ -157,8 +191,12 @@ void RunAgedSessionStd(std::size_t iters) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow("C++20 std::unordered_map (Aged 24B)", ms, iters * q_len,
-                 sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = "C++20 std::unordered_map (Aged 24B)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
 void RunAgedSessionAbsl(std::size_t iters) {
@@ -175,17 +213,25 @@ void RunAgedSessionAbsl(std::size_t iters) {
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintLookupRow("C++20 absl::flat_hash_map (Aged 24B)", ms, iters * q_len,
-                 sink);
+  PrintLookupRow(LookupRowSummary{
+      .label = "C++20 absl::flat_hash_map (Aged 24B)",
+      .total_ms = ms,
+      .total_ops = iters * q_len,
+      .checksum = sink,
+  });
 }
 
+struct IterRunSpec {
+  std::string label;
+  std::size_t iters = 0;
+};
+
 template <typename MapT, typename SweepFn>
-void RunIterLoop(const std::string& label, const MapT& map, std::size_t iters,
-                 SweepFn&& sweep_fn) {
+void RunIterLoop(const IterRunSpec& spec, const MapT& map, SweepFn&& sweep_fn) {
   std::uint64_t sink = sweep_fn(map);
   const std::size_t live = map.size();
   const auto t0 = Clock::now();
-  for (std::size_t i = 0; i < iters; ++i) {
+  for (std::size_t i = 0; i < spec.iters; ++i) {
     const auto* ptr = &map;
     DoNotOptimize(ptr);
     sink += sweep_fn(*ptr);
@@ -193,33 +239,44 @@ void RunIterLoop(const std::string& label, const MapT& map, std::size_t iters,
   }
   const auto t1 = Clock::now();
   const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  PrintSweepRow(label, ms, iters, live, sink);
+  PrintSweepRow(SweepRowSummary{
+      .label = spec.label,
+      .total_ms = ms,
+      .sweeps = spec.iters,
+      .live_entries = live,
+      .checksum = sink,
+  });
 }
 
 void RunIterStd(std::size_t iters, bool sparse) {
-  const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
+  static constexpr std::size_t kIterDatasetQueries = 1024;
+  const GatewayDataset ds = BuildDataset(kNumAgedEntries, kIterDatasetQueries);
   const auto map = sparse ? BuildAgedStdUnorderedPackedSparse(ds)
                           : BuildAgedStdUnorderedPacked(ds, true);
-  RunIterLoop(sparse ? "C++20 std::unordered_map (Sparse 200K)"
-                     : "C++20 std::unordered_map (Iter 2M Full)",
-              map, iters, Ep15StdUnorderedIterPacked);
+  RunIterLoop(
+      IterRunSpec{.label = sparse ? "C++20 std::unordered_map (Sparse 200K)"
+                                  : "C++20 std::unordered_map (Iter 2M Full)",
+                  .iters = iters},
+      map, Ep15StdUnorderedIterPacked);
 }
 
 void RunIterAbsl(std::size_t iters, bool sparse) {
-  const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
+  static constexpr std::size_t kIterDatasetQueries = 1024;
+  const GatewayDataset ds = BuildDataset(kNumAgedEntries, kIterDatasetQueries);
   const auto map = sparse ? BuildAgedAbslFlatPackedSparse(ds)
                           : BuildAgedAbslFlatPacked(ds, true);
-  RunIterLoop(sparse ? "C++20 absl::flat_hash_map (Sparse 200K)"
-                     : "C++20 absl::flat_hash_map (Iter 2M Full)",
-              map, iters, Ep15AbslFlatIterPacked);
+  RunIterLoop(
+      IterRunSpec{.label = sparse ? "C++20 absl::flat_hash_map (Sparse 200K)"
+                                  : "C++20 absl::flat_hash_map (Iter 2M Full)",
+                  .iters = iters},
+      map, Ep15AbslFlatIterPacked);
 }
 
 template <typename MapT>
 void MeasureMapRss(const std::string& label, const GatewayDataset& ds,
-                   bool session_value, bool reserve_capacity) {
-  std::uint64_t rss_before = 0;
-  std::uint64_t hwm_before = 0;
-  ReadProcessMemoryBytes(rss_before, hwm_before);
+                   bool reserve_capacity) {
+  static constexpr double kBytesPerMiB = 1024.0 * 1024.0;
+  const ProcessMemoryBytes mem_before = ReadProcessMemoryBytes();
 
   MapT map;
   if (reserve_capacity) {
@@ -227,22 +284,19 @@ void MeasureMapRss(const std::string& label, const GatewayDataset& ds,
   }
   for (std::size_t i = 0; i < ds.keys.size(); ++i) {
     if constexpr (std::is_same_v<typename MapT::mapped_type, std::uint64_t>) {
-      (void)session_value;
       map.emplace(ds.keys[i], ds.packed_vals[i]);
     } else {
-      (void)session_value;
       map.emplace(ds.keys[i], ds.session_vals[i]);
     }
   }
   std::size_t sz = map.size();
   DoNotOptimize(sz);
 
-  std::uint64_t rss_after = 0;
-  std::uint64_t hwm_after = 0;
-  ReadProcessMemoryBytes(rss_after, hwm_after);
-  const std::uint64_t delta =
-      rss_after > rss_before ? (rss_after - rss_before) : 0ULL;
-  const double mb = static_cast<double>(delta) / (1024.0 * 1024.0);
+  const ProcessMemoryBytes mem_after = ReadProcessMemoryBytes();
+  const std::uint64_t delta = mem_after.rss_bytes > mem_before.rss_bytes
+                                  ? (mem_after.rss_bytes - mem_before.rss_bytes)
+                                  : 0ULL;
+  const double mb = static_cast<double>(delta) / kBytesPerMiB;
   const double bytes_per_entry =
       static_cast<double>(delta) / static_cast<double>(ds.keys.size());
   std::cout << std::left << std::setw(42) << label << " | RSS=" << std::right
@@ -252,17 +306,18 @@ void MeasureMapRss(const std::string& label, const GatewayDataset& ds,
 }
 
 void RunBattle2Rss() {
-  const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
+  static constexpr std::size_t kRssDatasetQueries = 1024;
+  const GatewayDataset ds = BuildDataset(kNumAgedEntries, kRssDatasetQueries);
   std::cout
       << "\n=== Battle 2A: Resident Memory Footprint (2,000,000 Entries) ===\n";
   MeasureMapRss<std::unordered_map<std::uint64_t, std::uint64_t>>(
-      "C++20 std::unordered_map (16B Packed)", ds, false, true);
+      "C++20 std::unordered_map (16B Packed)", ds, true);
   MeasureMapRss<absl::flat_hash_map<std::uint64_t, std::uint64_t>>(
-      "C++20 absl::flat_hash_map (16B Packed)", ds, false, true);
+      "C++20 absl::flat_hash_map (16B Packed)", ds, true);
   MeasureMapRss<std::unordered_map<std::uint64_t, SessionState>>(
-      "C++20 std::unordered_map (32B Session)", ds, true, true);
+      "C++20 std::unordered_map (32B Session)", ds, true);
   MeasureMapRss<absl::flat_hash_map<std::uint64_t, SessionState>>(
-      "C++20 absl::flat_hash_map (32B Session)", ds, true, true);
+      "C++20 absl::flat_hash_map (32B Session)", ds, true);
 }
 
 template <typename MapT>
@@ -314,10 +369,12 @@ void RunBattle2Tail() {
 }
 
 void RunBattle3HashDos() {
-  std::uint64_t prime = 0;
-  const std::vector<std::uint64_t> dos_keys =
-      BuildLibstdcxxHashDosKeys(kNumHashDosKeys, prime);
-  const GatewayDataset normal_ds = BuildDataset(kNumHashDosKeys, 1024);
+  static constexpr std::size_t kHashDosNormalQueries = 1024;
+  const HashDosKeySet dos = BuildLibstdcxxHashDosKeys(kNumHashDosKeys);
+  const std::vector<std::uint64_t>& dos_keys = dos.keys;
+  const std::uint64_t prime = dos.discovered_prime;
+  const GatewayDataset normal_ds =
+      BuildDataset(kNumHashDosKeys, kHashDosNormalQueries);
 
   std::cout << "\n=== Battle 3: Adversarial HashDoS (" << kNumHashDosKeys
             << " Keys, libstdc++ prime=" << prime << ") ===\n";
@@ -431,19 +488,19 @@ int RunChallengeCli(int argc, char** argv) {
   } else if (mode == "b2_rss_std_packed") {
     const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
     MeasureMapRss<std::unordered_map<std::uint64_t, std::uint64_t>>(
-        "C++20 std::unordered_map (16B Packed)", ds, false, true);
+        "C++20 std::unordered_map (16B Packed)", ds, false);
   } else if (mode == "b2_rss_absl_packed") {
     const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
     MeasureMapRss<absl::flat_hash_map<std::uint64_t, std::uint64_t>>(
-        "C++20 absl::flat_hash_map (16B Packed)", ds, false, true);
+        "C++20 absl::flat_hash_map (16B Packed)", ds, false);
   } else if (mode == "b2_rss_std_session") {
     const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
     MeasureMapRss<std::unordered_map<std::uint64_t, SessionState>>(
-        "C++20 std::unordered_map (32B Session)", ds, true, true);
+        "C++20 std::unordered_map (32B Session)", ds, true);
   } else if (mode == "b2_rss_absl_session") {
     const GatewayDataset ds = BuildDataset(kNumAgedEntries, 1024);
     MeasureMapRss<absl::flat_hash_map<std::uint64_t, SessionState>>(
-        "C++20 absl::flat_hash_map (32B Session)", ds, true, true);
+        "C++20 absl::flat_hash_map (32B Session)", ds, true);
   } else if (mode == "b2_tail") {
     RunBattle2Tail();
   } else if (mode == "b3_hashdos") {

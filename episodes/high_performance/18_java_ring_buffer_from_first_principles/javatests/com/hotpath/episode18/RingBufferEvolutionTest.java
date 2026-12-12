@@ -19,6 +19,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.hotpath.episode18.model.TelemetryEvent;
 import com.hotpath.episode18.model.TelemetryFrameLayout;
 import com.hotpath.episode18.ref.IndustrialLibraryBenchmarks;
+import com.hotpath.episode18.ref.IndustrialLibraryBenchmarks.DisruptorBenchConfig;
+import com.hotpath.episode18.ref.IndustrialLibraryBenchmarks.MpmcBenchConfig;
 import com.hotpath.episode18.ring.TelemetrySinkState;
 import com.hotpath.episode18.ring.V0BlockingQueuePipe;
 import com.hotpath.episode18.ring.V1NaiveVolatileRing;
@@ -28,12 +30,14 @@ import com.hotpath.episode18.ring.V4BatchedRing;
 import com.hotpath.episode18.ring.V5OffHeapSegmentRing;
 import com.hotpath.episode18.ring.V5OffHeapSegmentRing.ArenaMode;
 import com.hotpath.episode18.ring.V6MagicMirrorRing;
+import com.hotpath.episode18.ring.V6MagicMirrorRing.FrameBatchPublishCursor;
 import com.hotpath.episode18.ring.V7MultiProducerBroadcastRing;
 import com.hotpath.episode18.ring.V7ShardedProducerPipe;
 import com.hotpath.episode18.ring.V7VyukovMpmcWorkQueue;
 import com.hotpath.episode18.wait.WaitStrategy;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -48,6 +52,20 @@ import org.junit.jupiter.params.provider.EnumSource;
 public final class RingBufferEvolutionTest {
 
   private static final int NUM_SINKS = 3;
+  private static final int SMALL_RING_CAPACITY = 256;
+  private static final int PRIME_RING_CAPACITY = 251;
+  private static final int V5_TEST_CAPACITY = 512;
+  private static final int V7A_TEST_CAPACITY = 1024;
+  private static final int V7B_TEST_CAPACITY = 512;
+  private static final int TEST_BATCH_SIZE = 32;
+  private static final int V7A_CLAIM_BATCH = 16;
+  private static final long SINGLE_PAGE_MIRROR_BYTES = 4096L;
+  private static final int STRADDLE_PAYLOAD_BYTES = 500;
+  private static final long STRADDLE_TOTAL_FRAMES = 10_000L;
+  private static final int STRADDLE_BATCH_FRAMES = 4;
+  private static final byte TEMPLATE_FILL_BYTE = (byte) 0x5A;
+  private static final int AGRONA_TEST_CAPACITY_BYTES = 65_536;
+  private static final int INDUSTRIAL_RING_CAPACITY = 1024;
 
   private static long expectedChecksum(long n, long ts) {
     long h = 0L;
@@ -72,7 +90,7 @@ public final class RingBufferEvolutionTest {
     final long expected = expectedChecksum(events, ts);
 
     // V0
-    V0BlockingQueuePipe v0 = new V0BlockingQueuePipe(256, NUM_SINKS);
+    V0BlockingQueuePipe v0 = new V0BlockingQueuePipe(SMALL_RING_CAPACITY, NUM_SINKS);
     TelemetrySinkState[] s0 = new TelemetrySinkState[NUM_SINKS];
     Thread[] t0 = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -94,14 +112,16 @@ public final class RingBufferEvolutionTest {
     for (long k = 0; k < events; k++) {
       v0.publish(k, ts);
     }
-    for (Thread t : t0) t.join();
+    for (Thread t : t0) {
+      t.join();
+    }
     for (TelemetrySinkState s : s0) {
       assertThat(s.eventsConsumed).isEqualTo(events);
       assertThat(s.checksum).isEqualTo(expected);
     }
 
     // V0b (batched drainTo consumer)
-    V0BlockingQueuePipe v0b = new V0BlockingQueuePipe(256, NUM_SINKS);
+    V0BlockingQueuePipe v0b = new V0BlockingQueuePipe(SMALL_RING_CAPACITY, NUM_SINKS);
     TelemetrySinkState[] s0b = new TelemetrySinkState[NUM_SINKS];
     Thread[] t0b = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -112,9 +132,9 @@ public final class RingBufferEvolutionTest {
               .start(
                   () -> {
                     try {
-                      java.util.ArrayList<TelemetryEvent> batch = new java.util.ArrayList<>(32);
+                      ArrayList<TelemetryEvent> batch = new ArrayList<>(TEST_BATCH_SIZE);
                       while (s0b[id].eventsConsumed < events) {
-                        int max = (int) Math.min(32, events - s0b[id].eventsConsumed);
+                        int max = (int) Math.min(TEST_BATCH_SIZE, events - s0b[id].eventsConsumed);
                         v0b.takeBatch(id, batch, max);
                         for (int k = 0; k < batch.size(); k++) {
                           s0b[id].accept(batch.get(k));
@@ -128,26 +148,33 @@ public final class RingBufferEvolutionTest {
     for (long k = 0; k < events; k++) {
       v0b.publish(k, ts);
     }
-    for (Thread t : t0b) t.join();
+    for (Thread t : t0b) {
+      t.join();
+    }
     for (TelemetrySinkState s : s0b) {
       assertThat(s.eventsConsumed).isEqualTo(events);
       assertThat(s.checksum).isEqualTo(expected);
     }
 
     // V1 (prime capacity 251 -> >79 wrap-arounds)
-    V1NaiveVolatileRing v1 = new V1NaiveVolatileRing(251, NUM_SINKS);
-    verifySingleStepRing(events, ts, expected, v1::publish, v1::consumeNext);
+    V1NaiveVolatileRing v1 = new V1NaiveVolatileRing(PRIME_RING_CAPACITY, NUM_SINKS);
+    verifySingleStepRing(
+        new SingleStepRingSpec(events, ts, expected, v1::publish, v1::consumeNext));
 
     // V2 (256 slots)
-    V2PaddedMaskedRing v2 = new V2PaddedMaskedRing(256, NUM_SINKS);
-    verifySingleStepRing(events, ts, expected, v2::publish, v2::consumeNext);
+    V2PaddedMaskedRing v2 = new V2PaddedMaskedRing(SMALL_RING_CAPACITY, NUM_SINKS);
+    verifySingleStepRing(
+        new SingleStepRingSpec(events, ts, expected, v2::publish, v2::consumeNext));
 
     // V3 (VarHandle + AdaptivePark)
-    V3VarHandleRing v3 = new V3VarHandleRing(256, NUM_SINKS, new WaitStrategy.AdaptivePark());
-    verifySingleStepRing(events, ts, expected, v3::publish, v3::consumeNext);
+    V3VarHandleRing v3 =
+        new V3VarHandleRing(SMALL_RING_CAPACITY, NUM_SINKS, new WaitStrategy.AdaptivePark());
+    verifySingleStepRing(
+        new SingleStepRingSpec(events, ts, expected, v3::publish, v3::consumeNext));
 
     // V4 (Batched)
-    V4BatchedRing v4 = new V4BatchedRing(256, NUM_SINKS, new WaitStrategy.BusySpin());
+    V4BatchedRing v4 =
+        new V4BatchedRing(SMALL_RING_CAPACITY, NUM_SINKS, new WaitStrategy.BusySpin());
     TelemetrySinkState[] s4 = new TelemetrySinkState[NUM_SINKS];
     Thread[] t4 = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -159,21 +186,27 @@ public final class RingBufferEvolutionTest {
                   () -> {
                     long next = 0;
                     while (next < events) {
-                      next += v4.drain(id, next, (int) Math.min(32, events - next), s4[id]);
+                      next +=
+                          v4.drain(s4[id], next, (int) Math.min(TEST_BATCH_SIZE, events - next));
                     }
                   });
     }
-    for (long seq = 0; seq < events; seq += 32) {
-      v4.publishBatch(seq, (int) Math.min(32, events - seq), ts);
+    for (long seq = 0; seq < events; seq += TEST_BATCH_SIZE) {
+      v4.publishBatch(seq, (int) Math.min(TEST_BATCH_SIZE, events - seq), ts);
     }
-    for (Thread t : t4) t.join();
+    for (Thread t : t4) {
+      t.join();
+    }
     for (TelemetrySinkState s : s4) {
       assertThat(s.eventsConsumed).isEqualTo(events);
       assertThat(s.checksum).isEqualTo(expected);
     }
 
     // V4b (Aged / Scattered Heap Slots)
-    V4BatchedRing v4Aged = new V4BatchedRing(256, NUM_SINKS, new WaitStrategy.BusySpin(), true);
+    V4BatchedRing v4Aged =
+        new V4BatchedRing(
+            new V4BatchedRing.Config(
+                SMALL_RING_CAPACITY, NUM_SINKS, new WaitStrategy.BusySpin(), true));
     TelemetrySinkState[] s4Aged = new TelemetrySinkState[NUM_SINKS];
     Thread[] t4Aged = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -185,14 +218,18 @@ public final class RingBufferEvolutionTest {
                   () -> {
                     long next = 0;
                     while (next < events) {
-                      next += v4Aged.drain(id, next, (int) Math.min(32, events - next), s4Aged[id]);
+                      next +=
+                          v4Aged.drain(
+                              s4Aged[id], next, (int) Math.min(TEST_BATCH_SIZE, events - next));
                     }
                   });
     }
-    for (long seq = 0; seq < events; seq += 32) {
-      v4Aged.publishBatch(seq, (int) Math.min(32, events - seq), ts);
+    for (long seq = 0; seq < events; seq += TEST_BATCH_SIZE) {
+      v4Aged.publishBatch(seq, (int) Math.min(TEST_BATCH_SIZE, events - seq), ts);
     }
-    for (Thread t : t4Aged) t.join();
+    for (Thread t : t4Aged) {
+      t.join();
+    }
     for (TelemetrySinkState s : s4Aged) {
       assertThat(s.eventsConsumed).isEqualTo(events);
       assertThat(s.checksum).isEqualTo(expected);
@@ -207,7 +244,9 @@ public final class RingBufferEvolutionTest {
     final long expected = expectedChecksum(events, ts);
 
     try (V5OffHeapSegmentRing ring =
-        new V5OffHeapSegmentRing(512, NUM_SINKS, new WaitStrategy.BusySpin(), mode)) {
+        new V5OffHeapSegmentRing(
+            new V5OffHeapSegmentRing.Config(
+                V5_TEST_CAPACITY, NUM_SINKS, new WaitStrategy.BusySpin(), mode))) {
       TelemetrySinkState[] sinks = new TelemetrySinkState[NUM_SINKS];
       Thread[] threads = new Thread[NUM_SINKS];
       for (int i = 0; i < NUM_SINKS; i++) {
@@ -219,14 +258,18 @@ public final class RingBufferEvolutionTest {
                     () -> {
                       long next = 0;
                       while (next < events) {
-                        next += ring.drain(id, next, (int) Math.min(32, events - next), sinks[id]);
+                        next +=
+                            ring.drain(
+                                sinks[id], next, (int) Math.min(TEST_BATCH_SIZE, events - next));
                       }
                     });
       }
-      for (long seq = 0; seq < events; seq += 32) {
-        ring.publishBatch(seq, (int) Math.min(32, events - seq), ts);
+      for (long seq = 0; seq < events; seq += TEST_BATCH_SIZE) {
+        ring.publishBatch(seq, (int) Math.min(TEST_BATCH_SIZE, events - seq), ts);
       }
-      for (Thread t : threads) t.join();
+      for (Thread t : threads) {
+        t.join();
+      }
       for (TelemetrySinkState s : sinks) {
         assertThat(s.eventsConsumed).isEqualTo(events);
         assertThat(s.checksum).isEqualTo(expected);
@@ -238,25 +281,26 @@ public final class RingBufferEvolutionTest {
   void v6MagicMirrorHardwareDoubleMappingAndBoundaryStraddle() throws Exception {
     // 4 KiB capacity (exact 1 OS page): writing a 1,000B frame across offset 3,800 MUST wrap
     // seamlessly onto byte 0 without a single branch or split copy!
-    final long cap = 4096L;
+    final long cap = SINGLE_PAGE_MIRROR_BYTES;
     try (V6MagicMirrorRing ring =
             V6MagicMirrorRing.createAnonymous(
-                cap, NUM_SINKS, new WaitStrategy.BusySpin(), ArenaMode.SHARED);
+                new V6MagicMirrorRing.AnonymousConfig(
+                    cap, NUM_SINKS, new WaitStrategy.BusySpin(), ArenaMode.SHARED));
         Arena pa = Arena.ofConfined()) {
       MemorySegment seg = ring.mirroredDataSegment();
       assertThat(seg.byteSize()).isEqualTo(2L * cap);
 
       // Direct hardware mirror proof: write at [cap - 8 .. cap + 8) and read back at offset 0!
-      seg.set(TelemetryFrameLayout.LONG_LE, cap - 8L, 0xCAFEBABE_11223344L);
-      seg.set(TelemetryFrameLayout.LONG_LE, cap, 0xDEADBEEF_55667788L);
-      assertThat(seg.get(TelemetryFrameLayout.LONG_LE, 0L)).isEqualTo(0xDEADBEEF_55667788L);
+      final long sentinelBefore = 0xCAFEBABE_11223344L;
+      final long sentinelWrap = 0xDEADBEEF_55667788L;
+      seg.set(TelemetryFrameLayout.LONG_LE, cap - Long.BYTES, sentinelBefore);
+      seg.set(TelemetryFrameLayout.LONG_LE, cap, sentinelWrap);
+      assertThat(seg.get(TelemetryFrameLayout.LONG_LE, 0L)).isEqualTo(sentinelWrap);
 
       // Now stream 10,000 frames of 500B payload (536B aligned -> non-divisor of 4096!) so
       // frames repeatedly straddle the exact 4 KiB physical page boundary!
-      final int payloadLen = 500;
-      final long totalFrames = 10_000L;
-      MemorySegment tpl = pa.allocate(payloadLen, 8L);
-      tpl.fill((byte) 0x5A);
+      MemorySegment tpl = pa.allocate(STRADDLE_PAYLOAD_BYTES, Long.BYTES);
+      tpl.fill(TEMPLATE_FILL_BYTE);
 
       TelemetrySinkState[] sinks = new TelemetrySinkState[NUM_SINKS];
       Thread[] threads = new Thread[NUM_SINKS];
@@ -268,20 +312,24 @@ public final class RingBufferEvolutionTest {
                 .start(
                     () -> {
                       long cursor = 0L;
-                      while (sinks[id].eventsConsumed < totalFrames) {
-                        cursor = ring.drainFrames(id, cursor, 4, sinks[id]);
+                      while (sinks[id].eventsConsumed < STRADDLE_TOTAL_FRAMES) {
+                        cursor = ring.drainFrames(sinks[id], cursor, STRADDLE_BATCH_FRAMES);
                       }
                     });
       }
 
+      FrameBatchPublishCursor batchSpec = new FrameBatchPublishCursor(tpl, STRADDLE_PAYLOAD_BYTES);
+      final long testTimestampNs = 777L;
       long expected = 0L;
-      for (long seq = 0; seq < totalFrames; seq += 4) {
-        int n = (int) Math.min(4, totalFrames - seq);
-        expected ^= ring.publishFrameBatch(seq, n, 777L, tpl, payloadLen);
+      for (long seq = 0; seq < STRADDLE_TOTAL_FRAMES; seq += STRADDLE_BATCH_FRAMES) {
+        int n = (int) Math.min(STRADDLE_BATCH_FRAMES, STRADDLE_TOTAL_FRAMES - seq);
+        expected ^= ring.publishFrameBatch(batchSpec.reset(seq, n, testTimestampNs));
       }
-      for (Thread t : threads) t.join();
+      for (Thread t : threads) {
+        t.join();
+      }
       for (TelemetrySinkState s : sinks) {
-        assertThat(s.eventsConsumed).isEqualTo(totalFrames);
+        assertThat(s.eventsConsumed).isEqualTo(STRADDLE_TOTAL_FRAMES);
         assertThat(s.checksum).isEqualTo(expected);
       }
     }
@@ -292,10 +340,12 @@ public final class RingBufferEvolutionTest {
     final int producers = 4;
     final long perProducer = 25_000L;
     final long total = producers * perProducer;
+    final long v7aTimestampNs = 42L;
+    final long v7bTimestampNs = 99L;
 
     // V7a: Multi-Producer Broadcast (4P -> 3C)
     V7MultiProducerBroadcastRing v7a =
-        new V7MultiProducerBroadcastRing(1024, NUM_SINKS, new WaitStrategy.BusySpin());
+        new V7MultiProducerBroadcastRing(V7A_TEST_CAPACITY, NUM_SINKS, new WaitStrategy.BusySpin());
     TelemetrySinkState[] sinks = new TelemetrySinkState[NUM_SINKS];
     Thread[] cThreads = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -307,7 +357,8 @@ public final class RingBufferEvolutionTest {
                   () -> {
                     long next = 0;
                     while (next < total) {
-                      next += v7a.drain(id, next, (int) Math.min(32, total - next), sinks[id]);
+                      next +=
+                          v7a.drain(sinks[id], next, (int) Math.min(TEST_BATCH_SIZE, total - next));
                     }
                   });
     }
@@ -328,30 +379,37 @@ public final class RingBufferEvolutionTest {
                     long rem = perProducer;
                     long sum = 0;
                     while (rem > 0) {
-                      int n = (int) Math.min(16, rem);
-                      sum ^= v7a.claimAndPublishBatch(n, 42L);
+                      int n = (int) Math.min(V7A_CLAIM_BATCH, rem);
+                      sum ^= v7a.claimAndPublishBatch(n, v7aTimestampNs);
                       rem -= n;
                     }
                     pSums[pid] = sum;
                   });
     }
     gate.countDown();
-    for (Thread p : pThreads) p.join();
-    for (Thread c : cThreads) c.join();
+    for (Thread p : pThreads) {
+      p.join();
+    }
+    for (Thread c : cThreads) {
+      c.join();
+    }
     long expA = 0L;
-    for (long s : pSums) expA ^= s;
+    for (long s : pSums) {
+      expA ^= s;
+    }
     for (TelemetrySinkState s : sinks) {
       assertThat(s.eventsConsumed).isEqualTo(total);
       assertThat(s.checksum).isEqualTo(expA);
     }
 
     // V7b: Vyukov MPMC Competing Work Queue (4P -> 4C)
-    V7VyukovMpmcWorkQueue v7b = new V7VyukovMpmcWorkQueue(512, new WaitStrategy.BusySpin());
+    V7VyukovMpmcWorkQueue v7b =
+        new V7VyukovMpmcWorkQueue(V7B_TEST_CAPACITY, new WaitStrategy.BusySpin());
     AtomicLong consumed = new AtomicLong(0L);
     AtomicBoolean prodDone = new AtomicBoolean(false);
-    TelemetrySinkState[] wSinks = new TelemetrySinkState[4];
-    Thread[] wThreads = new Thread[4];
-    for (int c = 0; c < 4; c++) {
+    TelemetrySinkState[] wSinks = new TelemetrySinkState[producers];
+    Thread[] wThreads = new Thread[producers];
+    for (int c = 0; c < producers; c++) {
       int cid = c;
       wSinks[cid] = new TelemetrySinkState(cid);
       wThreads[cid] =
@@ -360,7 +418,9 @@ public final class RingBufferEvolutionTest {
                   () -> {
                     while (true) {
                       if (v7b.tryDequeue(wSinks[cid])) {
-                        if (consumed.incrementAndGet() >= total) return;
+                        if (consumed.incrementAndGet() >= total) {
+                          return;
+                        }
                       } else if (prodDone.get() && consumed.get() >= total) {
                         return;
                       } else {
@@ -380,16 +440,22 @@ public final class RingBufferEvolutionTest {
                     long base = pid * perProducer;
                     long sum = 0;
                     for (long k = 0; k < perProducer; k++) {
-                      sum ^= v7b.enqueue(base + k, 99L);
+                      sum ^= v7b.enqueue(base + k, v7bTimestampNs);
                     }
                     wpSums[pid] = sum;
                   });
     }
-    for (Thread p : wpThreads) p.join();
+    for (Thread p : wpThreads) {
+      p.join();
+    }
     prodDone.set(true);
-    for (Thread w : wThreads) w.join();
+    for (Thread w : wThreads) {
+      w.join();
+    }
     long expB = 0;
-    for (long s : wpSums) expB ^= s;
+    for (long s : wpSums) {
+      expB ^= s;
+    }
     long actB = 0;
     long cntB = 0;
     for (TelemetrySinkState s : wSinks) {
@@ -400,21 +466,37 @@ public final class RingBufferEvolutionTest {
     assertThat(actB).isEqualTo(expB);
 
     // V7c: Sharded Producer Pipe sanity
-    V7ShardedProducerPipe v7c = new V7ShardedProducerPipe(2, 256, 2, new WaitStrategy.BusySpin());
+    V7ShardedProducerPipe v7c =
+        new V7ShardedProducerPipe(
+            new V7ShardedProducerPipe.Config(
+                2, SMALL_RING_CAPACITY, 2, new WaitStrategy.BusySpin()));
     assertThat(v7c.numProducers()).isEqualTo(2);
   }
 
   @Test
   void industrialReferenceAdaptersVerifyChecksums() throws Exception {
-    assertThat(IndustrialLibraryBenchmarks.runDisruptor1P3C(1024, 3, 20_000L, 32).checksumMatched())
+    assertThat(
+            IndustrialLibraryBenchmarks.runDisruptor1P3C(
+                    new DisruptorBenchConfig(
+                        INDUSTRIAL_RING_CAPACITY, NUM_SINKS, 20_000L, TEST_BATCH_SIZE))
+                .checksumMatched())
         .isTrue();
-    assertThat(IndustrialLibraryBenchmarks.runAgronaOneToOne(65_536, 20_000L).checksumMatched())
+    assertThat(
+            IndustrialLibraryBenchmarks.runAgronaOneToOne(AGRONA_TEST_CAPACITY_BYTES, 20_000L)
+                .checksumMatched())
         .isTrue();
-    assertThat(IndustrialLibraryBenchmarks.runAgronaManyToOne(65_536, 2, 10_000L).checksumMatched())
+    assertThat(
+            IndustrialLibraryBenchmarks.runAgronaManyToOne(AGRONA_TEST_CAPACITY_BYTES, 2, 10_000L)
+                .checksumMatched())
         .isTrue();
-    assertThat(IndustrialLibraryBenchmarks.runJctoolsSpscEvents(1024, 20_000L).checksumMatched())
+    assertThat(
+            IndustrialLibraryBenchmarks.runJctoolsSpscEvents(INDUSTRIAL_RING_CAPACITY, 20_000L)
+                .checksumMatched())
         .isTrue();
-    assertThat(IndustrialLibraryBenchmarks.runJctoolsMpmc(1024, 2, 2, 10_000L).checksumMatched())
+    assertThat(
+            IndustrialLibraryBenchmarks.runJctoolsMpmc(
+                    new MpmcBenchConfig(INDUSTRIAL_RING_CAPACITY, 2, 2, 10_000L))
+                .checksumMatched())
         .isTrue();
   }
 
@@ -428,8 +510,12 @@ public final class RingBufferEvolutionTest {
     void consume(int id, long seq, TelemetrySinkState sink);
   }
 
-  private static void verifySingleStepRing(
-      long events, long ts, long expected, Publisher pub, ConsumerStep con) throws Exception {
+  private record SingleStepRingSpec(
+      long events, long ts, long expectedChecksum, Publisher publisher, ConsumerStep consumer) {}
+
+  private static void verifySingleStepRing(SingleStepRingSpec spec) throws Exception {
+    long events = spec.events();
+    long ts = spec.ts();
     TelemetrySinkState[] sinks = new TelemetrySinkState[NUM_SINKS];
     Thread[] threads = new Thread[NUM_SINKS];
     for (int i = 0; i < NUM_SINKS; i++) {
@@ -440,17 +526,19 @@ public final class RingBufferEvolutionTest {
               .start(
                   () -> {
                     for (long k = 0; k < events; k++) {
-                      con.consume(id, k, sinks[id]);
+                      spec.consumer().consume(id, k, sinks[id]);
                     }
                   });
     }
     for (long k = 0; k < events; k++) {
-      pub.publish(k, ts);
+      spec.publisher().publish(k, ts);
     }
-    for (Thread t : threads) t.join();
+    for (Thread t : threads) {
+      t.join();
+    }
     for (TelemetrySinkState s : sinks) {
       assertThat(s.eventsConsumed).isEqualTo(events);
-      assertThat(s.checksum).isEqualTo(expected);
+      assertThat(s.checksum).isEqualTo(spec.expectedChecksum());
     }
   }
 }

@@ -593,44 +593,79 @@ struct ConnectionTraceOp {
   TraceOpKind kind = TraceOpKind::kRead;
 };
 
+inline constexpr std::uint32_t kDefaultPolicyWritePct = 5U;
+inline constexpr std::uint64_t kDefaultPolicyMissPct = 20ULL;
+inline constexpr std::uint64_t kPercentScale = 100ULL;
+inline constexpr double kDefaultZipfTheta = 0.99;
+inline constexpr std::uint64_t kHotRouteReadDivisor = 4ULL;
+inline constexpr std::uint32_t kBaseRefreshRps = 500U;
+inline constexpr std::uint32_t kRefreshRpsModulus = 4000U;
+inline constexpr std::uint64_t kChurnReadThresholdPct = 40ULL;
+inline constexpr std::uint64_t kChurnReadPlusUpdateThresholdPct = 50ULL;
+inline constexpr std::uint64_t kChurnUpsertThresholdPct = 75ULL;
+inline constexpr std::uint64_t kPolicyThreadSeedStride = 0x9E3779B97F4A7C15ULL;
+inline constexpr std::uint64_t kConnThreadSeedStride = 0xBF58476D1CE4E5B9ULL;
+
+/**
+ * @struct PolicyTraceOptions
+ * @brief Cohesive parameters controlling `RoutePolicyCache` trace synthesis.
+ */
+struct PolicyTraceOptions {
+  std::size_t num_threads = 1;
+  std::size_t ops_per_thread = 0;
+  std::size_t num_keys = 0;
+  KeySkewMode skew = KeySkewMode::kZipfian099;
+  std::uint32_t write_pct = kDefaultPolicyWritePct;
+};
+
+/**
+ * @struct ConnectionChurnTraceOptions
+ * @brief Cohesive parameters controlling `ConnectionRateTable` trace synthesis.
+ */
+struct ConnectionChurnTraceOptions {
+  std::size_t num_threads = 1;
+  std::size_t ops_per_thread = 0;
+  std::size_t initial_keys = 0;
+  KeySkewMode skew = KeySkewMode::kZipfian099;
+};
+
 /**
  * @brief Pre-generates per-thread `RoutePolicyCache` traces (`95%` Read with
  *        `20%` cache misses, `5%` control-plane refresh Upsert) outside timers.
- * @param num_threads Number of worker threads.
- * @param ops_per_thread Operations per thread.
- * @param num_keys Active policy population in cache.
- * @param skew Key distribution mode.
- * @param write_pct Percentage of upsert operations (`0..100`, default `5`).
- * @return Vector of `num_threads` operation vectors.
+ * @param options Thread count, ops per thread, key population, skew, and write
+ *        percentage.
+ * @return Vector of `options.num_threads` operation vectors.
  */
 inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
-    std::size_t num_threads, std::size_t ops_per_thread, std::size_t num_keys,
-    KeySkewMode skew, std::uint32_t write_pct = 5) {
-  YcsbScrambledZipfian zipf(num_keys, 0.99);
+    const PolicyTraceOptions& options) {
+  YcsbScrambledZipfian zipf(options.num_keys, kDefaultZipfTheta);
   const RoutePolicyKey hot_route_key = MakePolicyKey(0);
-  std::vector<std::vector<PolicyTraceOp>> traces(num_threads);
-  for (std::size_t t = 0; t < num_threads; ++t) {
+  std::vector<std::vector<PolicyTraceOp>> traces(options.num_threads);
+  for (std::size_t t = 0; t < options.num_threads; ++t) {
     DeterministicRng rng(kSeedPolicies ^ (static_cast<std::uint64_t>(t + 1) *
-                                          0x9E3779B97F4A7C15ULL));
+                                          kPolicyThreadSeedStride));
     auto& vec = traces[t];
-    vec.resize(ops_per_thread);
-    for (std::size_t i = 0; i < ops_per_thread; ++i) {
-      const std::uint64_t roll = rng.NextU64() % 100ULL;
-      const bool is_write = (roll < write_pct);
-      const bool is_miss = (!is_write && ((rng.NextU64() % 100ULL) < 20ULL) &&
-                            skew != KeySkewMode::kHotRoute25Pct);
+    vec.resize(options.ops_per_thread);
+    for (std::size_t i = 0; i < options.ops_per_thread; ++i) {
+      const std::uint64_t roll = rng.NextU64() % kPercentScale;
+      const bool is_write = (roll < options.write_pct);
+      const bool is_miss =
+          (!is_write &&
+           ((rng.NextU64() % kPercentScale) < kDefaultPolicyMissPct) &&
+           options.skew != KeySkewMode::kHotRoute25Pct);
 
       RoutePolicyKey k{};
       if (is_miss) {
         const std::size_t miss_slot =
-            num_keys + static_cast<std::size_t>(rng.NextU64() % num_keys);
+            options.num_keys +
+            static_cast<std::size_t>(rng.NextU64() % options.num_keys);
         k = MakePolicyKey(miss_slot);
-      } else if (skew == KeySkewMode::kUniform) {
-        k = MakePolicyKey(rng.NextU64() % num_keys);
-      } else if (skew == KeySkewMode::kZipfian099) {
+      } else if (options.skew == KeySkewMode::kUniform) {
+        k = MakePolicyKey(rng.NextU64() % options.num_keys);
+      } else if (options.skew == KeySkewMode::kZipfian099) {
         k = MakePolicyKey(zipf.NextIndex(rng));
       } else {
-        if (!is_write && (rng.NextU64() % 4ULL) == 0ULL) {
+        if (!is_write && (rng.NextU64() % kHotRouteReadDivisor) == 0ULL) {
           k = hot_route_key;
         } else {
           k = MakePolicyKey(zipf.NextIndex(rng));
@@ -638,7 +673,8 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
       }
       vec[i] = PolicyTraceOp{
           .key = k,
-          .new_rps = static_cast<std::uint32_t>(500 + ((i + t) % 4000)),
+          .new_rps = static_cast<std::uint32_t>(kBaseRefreshRps +
+                                                ((i + t) % kRefreshRpsModulus)),
           .kind = is_write ? TraceOpKind::kUpsert : TraceOpKind::kRead,
       };
     }
@@ -650,41 +686,38 @@ inline std::vector<std::vector<PolicyTraceOp>> BuildPolicyTraces(
  * @brief Pre-generates per-thread `ConnectionRateTable` churn traces
  *        (`40%` Read, `10%` in-place token decrement, `25%` new connection
  *        insert, `25%` disconnect/TTL erase).
- * @param num_threads Number of worker threads.
- * @param ops_per_thread Operations per thread.
- * @param initial_keys Initial active connections (`[0, initial_keys)`).
- * @param skew Uniform vs. Zipfian vs. Hot-Stream skew.
- * @return Vector of `num_threads` connection trace vectors.
+ * @param options Thread count, ops per thread, initial active keys, and skew.
+ * @return Vector of `options.num_threads` connection trace vectors.
  */
 inline std::vector<std::vector<ConnectionTraceOp>> BuildConnectionChurnTraces(
-    std::size_t num_threads, std::size_t ops_per_thread,
-    std::size_t initial_keys, KeySkewMode skew) {
-  const std::size_t universe = initial_keys * 2ULL;
-  YcsbScrambledZipfian zipf(universe, 0.99);
+    const ConnectionChurnTraceOptions& options) {
+  const std::size_t universe = options.initial_keys * 2ULL;
+  YcsbScrambledZipfian zipf(universe, kDefaultZipfTheta);
   const std::uint64_t hot_stream = MakeConnectionKey(0);
-  std::vector<std::vector<ConnectionTraceOp>> traces(num_threads);
-  for (std::size_t t = 0; t < num_threads; ++t) {
+  std::vector<std::vector<ConnectionTraceOp>> traces(options.num_threads);
+  for (std::size_t t = 0; t < options.num_threads; ++t) {
     DeterministicRng rng(kSeedConnections ^ (static_cast<std::uint64_t>(t + 1) *
-                                             0xBF58476D1CE4E5B9ULL));
+                                             kConnThreadSeedStride));
     auto& vec = traces[t];
-    vec.resize(ops_per_thread);
-    for (std::size_t i = 0; i < ops_per_thread; ++i) {
-      const std::uint64_t op_roll = rng.NextU64() % 100ULL;
+    vec.resize(options.ops_per_thread);
+    for (std::size_t i = 0; i < options.ops_per_thread; ++i) {
+      const std::uint64_t op_roll = rng.NextU64() % kPercentScale;
       TraceOpKind kind = TraceOpKind::kRead;
-      if (op_roll < 50ULL) {
-        kind = (op_roll < 40ULL) ? TraceOpKind::kRead
-                                 : TraceOpKind::kUpdateTokensInPlace;
-      } else if (op_roll < 75ULL) {
+      if (op_roll < kChurnReadPlusUpdateThresholdPct) {
+        kind = (op_roll < kChurnReadThresholdPct)
+                   ? TraceOpKind::kRead
+                   : TraceOpKind::kUpdateTokensInPlace;
+      } else if (op_roll < kChurnUpsertThresholdPct) {
         kind = TraceOpKind::kUpsert;
       } else {
         kind = TraceOpKind::kErase;
       }
 
       std::uint64_t key = 0;
-      if (skew == KeySkewMode::kHotRoute25Pct && kind == TraceOpKind::kRead &&
-          (rng.NextU64() % 2ULL) == 0ULL) {
+      if (options.skew == KeySkewMode::kHotRoute25Pct &&
+          kind == TraceOpKind::kRead && (rng.NextU64() % 2ULL) == 0ULL) {
         key = hot_stream;
-      } else if (skew == KeySkewMode::kUniform) {
+      } else if (options.skew == KeySkewMode::kUniform) {
         key = MakeConnectionKey(rng.NextU64() % universe);
       } else {
         key = MakeConnectionKey(zipf.NextIndex(rng));
