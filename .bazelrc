@@ -34,7 +34,7 @@ build --tool_java_runtime_version=remotejdk_21
 build --javacopt=-Xlint:all
 build --javacopt=-Werror
 
-# Hermetic Java 25 LTS Profile (for Episodes 18-20: FFM API JEP 454, Compact Object Headers JEP 519, Concurrent & Ordered Maps)
+# Hermetic Java 25 LTS Profile (for Episodes 18-21: FFM API JEP 454, Compact Object Headers JEP 519, Concurrent/Ordered Maps & Modular Telemetry)
 build:java25 --java_language_version=25
 build:java25 --java_runtime_version=remotejdk_25
 build:java25 --tool_java_language_version=25
