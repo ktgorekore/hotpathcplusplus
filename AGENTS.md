@@ -85,6 +85,12 @@ Every code file (C++, Python, Bazel `MODULE.bazel`, `BUILD.bazel`, shell scripts
 3. **Single-Line Nested Namespaces:** Use C++17 single-line nested namespace syntax (e.g., `namespace hotpath::episode01 { ... }`). Do NOT use multi-line nested namespace blocks.
 4. **Doxygen Documentation:** All public functions, structs, classes, and benchmarks MUST contain explicit API documentation using Doxygen style tags (`/** ... */` with `@brief`, `@param`, and `@return`).
 5. **Abseil & High-Performance Primitives:** Where applicable, prefer Abseil primitives and cache-friendly data structures for low-latency operations.
+6. **Semantic Parameter & Return Structs (No Multi-Scalar Signatures or Out-Parameters):** Functions MUST NOT take 4+ loose positional scalar parameters of easily confused types or return multiple values via C-style mutable reference/pointer out-parameters (`uint32_t& out_x, uint32_t& inout_y`). Group cohesive inputs into semantically named parameter structs (e.g., `TenantPolicyQuery`, `RouteSloQuery`, `BillingWorkInput`) and return cohesive results by value in named structs or `std::optional` / `std::expected` / `absl::StatusOr`.
+7. **Zero Magic Numbers Inside Functions:** Do NOT embed unexplained numeric literals (thresholds, timeouts, status codes, bit shifts, wire byte offsets, fallback weights, or distribution weights) inside function bodies. Define named `constexpr` constants or configurable policy/options structs so every domain rule is self-documenting, maintainable, and directly unit-testable with custom configurations.
+
+### Google Java Style Guide
+1. **Formatting:** All Java code (Java 25 LTS) must adhere to the [Google Java Style Guide](https://google.github.io/styleguide/javaguide.html) and pass `bazel run //tools:format_java -- --check` (`google-java-format`).
+2. **Semantic Records/Value Objects & Zero Magic Numbers:** Group related inputs, stage transitions, and return values into Java `record` types or semantic context objects (avoiding long positional parameter lists while preserving zero per-event heap allocation on zero-copy hot paths), and define named `static final` constants or configuration records rather than magic numeric literals inside method bodies.
 
 ### Google Python Style Guide
 1. **Formatting:** Python code must follow the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html). Indentation is 4 spaces.
