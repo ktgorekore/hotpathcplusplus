@@ -455,6 +455,26 @@ alias(
 )
 
 alias(
+    name = "modular_telemetry",
+    actual = "//common/modular_telemetry:modular_telemetry",
+)
+
+alias(
+    name = "modular_telemetry_benchmark",
+    actual = "//episodes/high_performance/21_clean_architecture_without_tax:benchmark",
+)
+
+alias(
+    name = "ep21_java_forensics",
+    actual = "//episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics",
+)
+
+alias(
+    name = "ep21_java_forensics_compact",
+    actual = "//episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics_compact",
+)
+
+alias(
     name = "ai_ep02_benchmark",
     actual = "//episodes/ai/02_how_ai_learns:benchmark",
 )
