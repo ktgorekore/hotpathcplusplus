@@ -50,6 +50,12 @@ build:java25_zgc --jvmopt=-Xms4g
 build:java25_zgc --jvmopt=-Xmx4g
 build:java25_zgc --jvmopt=-XX:+AlwaysPreTouch
 
+# Portable x86-64-v3 + PCLMUL baseline for heterogeneous CI runners
+# (overrides default -march=native so cached ~/.cache/bazel artifacts stay
+# portable across Intel Xeon and AMD EPYC GitHub Actions VMs).
+build:ci --copt=-march=x86-64-v3
+build:ci --copt=-mpclmul
+
 # Execution defaults to optimized mode
 run --compilation_mode=opt
 test --compilation_mode=opt

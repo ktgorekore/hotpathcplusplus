@@ -97,12 +97,11 @@ jobs:
           CXX: ${{ matrix.compiler.cxx }}
         run: |
           bazel build //... \
+            --config=ci \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
-            --verbose_failures \
-            --copt=-march=x86-64-v3 \
-            --copt=-mpclmul
+            --verbose_failures
 
       - name: Bazel Test Unit Targets (//...)
         env:
@@ -110,14 +109,13 @@ jobs:
           CXX: ${{ matrix.compiler.cxx }}
         run: |
           bazel test //... \
+            --config=ci \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
             --verbose_failures \
             --test_output=errors \
-            --test_tag_filters=-benchmark \
-            --copt=-march=x86-64-v3 \
-            --copt=-mpclmul
+            --test_tag_filters=-benchmark
 
   java25-and-format:
     name: Java Formatting & Java 25 LTS Tests
@@ -143,12 +141,13 @@ jobs:
       - name: Enforce Google Java Formatting
         run: |
           bazel run //tools:format_java \
+            --config=ci \
             --repository_cache=~/.cache/bazel-repo \
             -- --check
 
       - name: Build & Test Episodes 18–21 under Hermetic Java 25 LTS
         run: |
-          bazel build --config=java25 \
+          bazel build --config=ci --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
@@ -160,7 +159,7 @@ jobs:
             //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics_compact \
             //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics \
             //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics_compact
-          bazel test --config=java25 \
+          bazel test --config=ci --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
             --curses=no \
