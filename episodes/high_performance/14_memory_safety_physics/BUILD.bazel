@@ -25,10 +25,6 @@ package(default_visibility = ["//visibility:public"])
 cc_binary(
     name = "benchmark",
     srcs = ["benchmark.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         "//common/memory_safety",
         "@google_benchmark//:benchmark_main",
@@ -43,10 +39,6 @@ alias(
 cc_binary(
     name = "challenge",
     srcs = ["challenge.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         "//common/memory_safety",
     ],
@@ -55,10 +47,6 @@ cc_binary(
 cc_binary(
     name = "benchmark_spatial_and_temporal",
     srcs = ["benchmark_spatial_and_temporal.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         "//common/memory_safety",
     ],

@@ -22,19 +22,11 @@ cc_library(
         "memory_safety.h",
         "order_book_types.h",
     ],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
 )
 
 cc_test(
     name = "memory_safety_test",
     srcs = ["memory_safety_test.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":memory_safety",
         "@googletest//:gtest_main",
@@ -44,10 +36,6 @@ cc_test(
 cc_binary(
     name = "memory_safety_benchmark",
     srcs = ["memory_safety_benchmark.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":memory_safety",
         "@google_benchmark//:benchmark_main",
@@ -58,8 +46,6 @@ cc_binary(
     name = "memory_safety_benchmark_hardened",
     srcs = ["memory_safety_benchmark.cc"],
     copts = [
-        "-O3",
-        "-march=native",
         "-D_GLIBCXX_ASSERTIONS",
     ],
     deps = [
@@ -71,10 +57,6 @@ cc_binary(
 cc_binary(
     name = "challenge",
     srcs = ["challenge.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":memory_safety",
     ],

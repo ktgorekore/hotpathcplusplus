@@ -25,10 +25,6 @@ package(default_visibility = ["//visibility:public"])
 cc_binary(
     name = "benchmark",
     srcs = ["benchmark.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         "//common/cpp_vs_java_jit",
         "@google_benchmark//:benchmark_main",
@@ -43,10 +39,6 @@ alias(
 cc_binary(
     name = "challenge",
     srcs = ["challenge.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         "//common/cpp_vs_java_jit",
     ],

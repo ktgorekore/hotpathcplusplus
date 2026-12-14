@@ -20,19 +20,11 @@ cc_library(
     name = "cpp_vs_java_jit",
     srcs = ["cpp_vs_java_jit_oop_tu.cc"],
     hdrs = ["cpp_vs_java_jit.h"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
 )
 
 cc_test(
     name = "cpp_vs_java_jit_test",
     srcs = ["cpp_vs_java_jit_test.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":cpp_vs_java_jit",
         "@googletest//:gtest_main",
@@ -42,10 +34,6 @@ cc_test(
 cc_binary(
     name = "cpp_vs_java_jit_benchmark",
     srcs = ["cpp_vs_java_jit_benchmark.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":cpp_vs_java_jit",
         "@google_benchmark//:benchmark_main",
@@ -60,8 +48,6 @@ cc_binary(
         "cpp_vs_java_jit_oop_tu.cc",
     ],
     copts = [
-        "-O3",
-        "-march=native",
         "-flto",
     ],
     linkopts = [
@@ -75,10 +61,6 @@ cc_binary(
 cc_binary(
     name = "challenge",
     srcs = ["challenge.cc"],
-    copts = [
-        "-O3",
-        "-march=native",
-    ],
     deps = [
         ":cpp_vs_java_jit",
     ],
