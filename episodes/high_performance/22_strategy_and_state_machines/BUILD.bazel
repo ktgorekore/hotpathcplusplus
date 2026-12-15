@@ -1,0 +1,114 @@
+# Copyright 2026 Hot Path C++ Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_java//java:defs.bzl", "java_binary", "java_library")
+load("//tools:junit5.bzl", "junit5_test")
+
+package(default_visibility = ["//visibility:public"])
+
+# Episode 22 Java targets use finalized Java 25 LTS Data-Oriented Programming
+# features (sealed interfaces, record patterns, and unnamed pattern variables `_`
+# via JEP 409/440/441/456, plus JEP 519 Compact Object Headers). They are
+# automatically enabled under `--config=java25` and gracefully skipped when
+# building `//...` under the repository's default Java 21 LTS toolchain.
+config_setting(
+    name = "java25_enabled",
+    values = {"java_language_version": "25"},
+)
+
+_REQUIRES_JAVA25 = select({
+    ":java25_enabled": [],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# ------------------------------------------------------------------------------
+# C++20 Production Multi-Rail Payment Orchestrator Benchmark (Google Benchmark)
+# ------------------------------------------------------------------------------
+
+cc_binary(
+    name = "benchmark",
+    srcs = ["benchmark.cc"],
+    deps = [
+        "//common/payment_orchestrator",
+        "@google_benchmark//:benchmark_main",
+    ],
+)
+
+# ------------------------------------------------------------------------------
+# Java 25 LTS Production Multi-Rail Payment Orchestrator (--config=java25)
+# ------------------------------------------------------------------------------
+
+java_library(
+    name = "java_payment_orchestrator_lib",
+    srcs = glob(["java/**/*.java"]),
+    target_compatible_with = _REQUIRES_JAVA25,
+)
+
+java_binary(
+    name = "java_payment_forensics",
+    jvm_flags = [
+        "-Xms6g",
+        "-Xmx6g",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+UseG1GC",
+    ],
+    main_class = "com.hotpath.episode22.JavaPaymentForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_payment_orchestrator_lib",
+    ],
+)
+
+java_binary(
+    name = "java_payment_forensics_compact",
+    jvm_flags = [
+        "-Xms6g",
+        "-Xmx6g",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+UseG1GC",
+        "-XX:+UseCompactObjectHeaders",
+    ],
+    main_class = "com.hotpath.episode22.JavaPaymentForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_payment_orchestrator_lib",
+    ],
+)
+
+java_binary(
+    name = "java_payment_forensics_zgc",
+    jvm_flags = [
+        "-Xms6g",
+        "-Xmx6g",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+UseZGC",
+        "-XX:+UseCompactObjectHeaders",
+    ],
+    main_class = "com.hotpath.episode22.JavaPaymentForensics",
+    target_compatible_with = _REQUIRES_JAVA25,
+    runtime_deps = [
+        ":java_payment_orchestrator_lib",
+    ],
+)
+
+junit5_test(
+    name = "java_payment_orchestrator_test",
+    srcs = glob(["javatests/**/*.java"]),
+    target_compatible_with = _REQUIRES_JAVA25,
+    test_class = "com.hotpath.episode22.JavaPaymentOrchestratorTest",
+    deps = [
+        ":java_payment_orchestrator_lib",
+    ],
+)

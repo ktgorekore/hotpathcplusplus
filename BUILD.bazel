@@ -475,6 +475,31 @@ alias(
 )
 
 alias(
+    name = "payment_orchestrator",
+    actual = "//common/payment_orchestrator:payment_orchestrator",
+)
+
+alias(
+    name = "payment_orchestrator_benchmark",
+    actual = "//episodes/high_performance/22_strategy_and_state_machines:benchmark",
+)
+
+alias(
+    name = "ep22_java_forensics",
+    actual = "//episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics",
+)
+
+alias(
+    name = "ep22_java_forensics_compact",
+    actual = "//episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics_compact",
+)
+
+alias(
+    name = "ep22_java_forensics_zgc",
+    actual = "//episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics_zgc",
+)
+
+alias(
     name = "ai_ep02_benchmark",
     actual = "//episodes/ai/02_how_ai_learns:benchmark",
 )
