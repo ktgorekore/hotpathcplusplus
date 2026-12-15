@@ -145,7 +145,7 @@ jobs:
             --repository_cache=~/.cache/bazel-repo \
             -- --check
 
-      - name: Build & Test Episodes 18–21 under Hermetic Java 25 LTS
+      - name: Build & Test Episodes 18–22 under Hermetic Java 25 LTS
         run: |
           bazel build --config=ci --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
@@ -158,7 +158,10 @@ jobs:
             //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics \
             //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_forensics_compact \
             //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics \
-            //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics_compact
+            //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_forensics_compact \
+            //episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics \
+            //episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics_compact \
+            //episodes/high_performance/22_strategy_and_state_machines:java_payment_forensics_zgc
           bazel test --config=ci --config=java25 \
             --repository_cache=~/.cache/bazel-repo \
             --color=yes \
@@ -168,7 +171,9 @@ jobs:
             //common/java_ring_buffer:cpp_ring_parity_test \
             //common/ordered_maps:ordered_maps_test \
             //common/modular_telemetry:modular_telemetry_test \
+            //common/payment_orchestrator:payment_orchestrator_test \
             //episodes/high_performance/18_java_ring_buffer_from_first_principles:java_ring_test \
             //episodes/high_performance/19_concurrent_hash_maps:java_map_test \
             //episodes/high_performance/20_trees_and_ordered_maps:java_ordered_map_test \
-            //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_test
+            //episodes/high_performance/21_clean_architecture_without_tax:java_modular_telemetry_test \
+            //episodes/high_performance/22_strategy_and_state_machines:java_payment_orchestrator_test
